@@ -8,6 +8,12 @@ export function normalizeOcrText(text) {
     .replace(/\r/g, '\n')
     .replace(/k\s*c\s*a\s*l/gi, 'kcal')
     .replace(/Nutrition(?:al)?\s*Inf(?:ormation)?/gi, 'Nutrition Information')
+    // Repair common table-row label distortions before value extraction.
+    .replace(/\bcar[a-z]{2,10}hydrate\b/gi, 'Carbohydrate')
+    .replace(/\bcar(?:gonydrate|conydate|vomydate)\b/gi, 'Carbohydrate')
+    .replace(/\btot[ea]l\s+sugars?\b/gi, 'Total Sugars')
+    .replace(/\bto[dtel]{1,4}\s+fa[tl]\b/gi, 'Total Fat')
+    .replace(/\bso[lt]rated\s+fa[tl]\b/gi, 'Saturated Fat')
     // "(g)" unit tokens OCR as "(9)", "(6)", "{g)", "[q]" etc. — normalize so
     // row regexes match and the stray digit doesn't pollute the row's numbers.
     .replace(/(^|[^\d])[({[]\s*[g9q6]\s*[)}\]]/gi, '$1(g)')
@@ -20,9 +26,21 @@ export function normalizeOcrText(text) {
     )
     // "Protein 759" / "Protein 75g" with no % column — trailing 9 is the unit.
     .replace(/\b(protein)\b([^\n%]{0,24}?)(\d{2})9(?=\s*$|\s*[^%\d])/gim, '$1$2$3g')
+    // The same trailing-unit error occurs without an RDA value on many rows:
+    // "Carbohydrate 5429" = "54.2g", "Total Fat 3249" = "32.4g".
+    // Remove only the final OCR'd unit digit here; decimal restoration is
+    // handled later using per-100g bounds and cross-row consistency.
+    .replace(
+      /\b(carbohydrate|total\s+sugars?|added\s+sugars?|total\s+fat|saturated\s+fat|trans\s+fat)\b([^\n\d]{0,24}?)(\d{2,4}|\d{1,2}\.\d)9(?=\s*$|\s*[|])/gim,
+      '$1$2$3g'
+    )
     // Standalone leading-zero integers are dropped decimals: "015" was 0.15,
     // "01" was 0.1 (trans fat / added sugar rows).
-    .replace(/(^|[\s|(])0(\d{1,2})(?=$|[\s|)%])/gm, '$10.$2')
+    .replace(/(^|[\s|(])0(\d{1,2})(?=$|[\s|)%g])/gm, '$10.$2')
+    // Short/garbled Energy row labels are common beside dense table borders.
+    // Restrict the repair to a following three-digit value to avoid changing
+    // ordinary words elsewhere on the package.
+    .replace(/\b(?:ene|enery|enerqy)\s+(?=\d{3}(?:\.\d+)?\b)/gi, 'Energy ')
     .replace(/([Ee]nergy)\s+([\d.]+)/g, '$1: $2')
     // Serve-size headers pollute macro parses ("Protein" bleed from "20g").
     .replace(/serve\s*size\s*[:\-]?\s*\d+\s*g\**/gi, ' ')
@@ -477,6 +495,25 @@ export function refineEnergyFromLabel(text, nutrition) {
   const start = text.search(/nutrition/i);
   const block = start >= 0 ? text.slice(start, start + 3500) : text;
 
+  // A three-digit value printed on the Energy row is stronger evidence than a
+  // macro-derived candidate assembled from OCR number soup. Units themselves
+  // are frequently read as "heal", "keal", etc., so anchor to the row label.
+  const rowEnergyValues = [];
+  for (const line of block.split(/\n/)) {
+    if (!/energy/i.test(line)) continue;
+    for (const raw of line.match(/\b\d{3}(?:\.\d+)?\b/g) || []) {
+      const value = Number(raw);
+      if (value >= 150 && value <= 600) rowEnergyValues.push(value);
+    }
+  }
+  const uniqueRowEnergy = [...new Set(rowEnergyValues)];
+  if (uniqueRowEnergy.length === 1) {
+    return sanitizeNutritionPer100g({
+      ...nutrition,
+      energy_kcal: uniqueRowEnergy[0],
+    });
+  }
+
   /** @type {number[]} */
   const candidates = [...extractExplicitKcalValues(text)];
 
@@ -683,6 +720,12 @@ function extractLineMacroHints(text) {
     if (/carbohydrate|carhaty|carboh|carb\b/i.test(line)) {
       const v = nums.find((n) => n >= 45 && n <= 75);
       if (v != null) hints.carbs_g = v;
+      else {
+        const droppedTwo = nums.find((n) => n >= 3000 && n <= 9000);
+        const droppedOne = nums.find((n) => n >= 300 && n <= 900);
+        if (droppedTwo != null) hints.carbs_g = scaleDroppedDecimal(droppedTwo, 2);
+        else if (droppedOne != null) hints.carbs_g = scaleDroppedDecimal(droppedOne, 1);
+      }
     }
     if (/protein/i.test(line)) {
       // Concentrates (wheat gluten, whey) are 40–90g; snacks are typically 3–15g.
@@ -1071,6 +1114,21 @@ function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHin
     }
   }
   if (
+    nutrition.carbs_g == null &&
+    nutrition.energy_kcal != null &&
+    nutrition.protein_g != null &&
+    nutrition.fat_g != null
+  ) {
+    const e = Number(nutrition.energy_kcal);
+    const p = Number(nutrition.protein_g);
+    const f = Number(nutrition.fat_g);
+    const implied = (e - p * 4 - f * 9) / 4;
+    if (implied >= 0 && implied <= 90) {
+      nutrition.carbs_g = Math.round(implied * 10) / 10;
+      nutrition._carbsRecoveredFromEnergy = true;
+    }
+  }
+  if (
     nutrition.fat_g != null &&
     nutrition.saturated_fat_g != null &&
     Number(nutrition.fat_g) < Number(nutrition.saturated_fat_g)
@@ -1092,6 +1150,40 @@ function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHin
  * @param {Record<string, unknown> | null} nutrition
  * @param {string} text
  */
+/**
+ * Read conditional saturated-fat values printed as "14.6g OR 7.4g".
+ * Some Indian snack packs use the two values for different oil batches.
+ * @param {string} text
+ * @returns {[number, number] | null} ascending [min, max], per 100 g
+ */
+export function extractSaturatedFatRange(text) {
+  if (!text || !/\bsaturat/i.test(text) || !/\bOR\b/i.test(text)) return null;
+  const normalized = normalizeOcrText(text);
+  const match = normalized.match(
+    /saturat(?:ed|es)?\s*fat([\s\S]{0,120}?)(?=trans\s*fat|sodium|$)/i
+  );
+  if (!match || !/\bOR\b/i.test(match[1])) return null;
+
+  const halves = match[1].split(/\bOR\b/i);
+  if (halves.length < 2) return null;
+  const readValue = (part) => {
+    const decimals = [...part.matchAll(/\b(\d{1,2}\.\d)\s*g?\b/gi)].map((m) =>
+      Number(m[1])
+    );
+    if (decimals.length) return decimals[0];
+    // Decimal point occasionally drops: 146g / 74g -> 14.6 / 7.4.
+    const dropped = [...part.matchAll(/\b(\d{2,3})\s*g\b/gi)]
+      .map((m) => Number(m[1]) / 10)
+      .find((n) => n > 0 && n <= 40);
+    return dropped ?? null;
+  };
+
+  const a = readValue(halves[0]);
+  const b = readValue(halves[1]);
+  if (a == null || b == null || a === b) return null;
+  return /** @type {[number, number]} */ ([Math.min(a, b), Math.max(a, b)]);
+}
+
 function finalizeParsedNutrition(nutrition, text) {
   if (!nutrition) return null;
   const hints = extractLineMacroHints(text);
@@ -1109,6 +1201,16 @@ function finalizeParsedNutrition(nutrition, text) {
       (key === 'fat_g' && cur < 8 && Number(val) >= 8);
     if (shouldOverride) merged[key] = val;
   }
+  const range = extractSaturatedFatRange(text);
+  if (range) {
+    // Batch is unknown, so score the conservative (higher saturated-fat) case.
+    merged.saturated_fat_g = range[1];
+  }
+  // Seed repairs with the row-anchored energy first. Energy determines whether
+  // dropped macro decimals and an implausibly low total-fat read can be safely
+  // repaired from the label's own macro balance.
+  const energySeed = refineEnergyFromLabel(text, sanitizeNutritionPer100g(merged));
+  if (energySeed?.energy_kcal != null) merged.energy_kcal = energySeed.energy_kcal;
   const repaired = repairMisreadDecimalMacros(merged, text, hints);
   return refineEnergyFromLabel(text, sanitizeNutritionPer100g(repaired));
 }
@@ -1250,6 +1352,51 @@ export function hasPackLabelSection(text) {
 }
 
 /**
+ * Validate nutrition with relationships that hold across product categories.
+ * This deliberately uses broad label-rounding tolerances and never assumes a
+ * particular food, brand, or expected nutrient profile.
+ */
+export function assessNutritionCoherence(nutrition) {
+  const n = sanitizeNutritionPer100g(nutrition);
+  if (!n) return { valid: false, energyCheck: 'unknown', reasons: ['empty'] };
+  const reasons = [];
+  const raw = nutrition || {};
+  const rawValue = (key) => (raw[key] == null ? Number.NaN : Number(raw[key]));
+  const value = (key) => (n[key] == null ? Number.NaN : Number(n[key]));
+  const rawP = rawValue('protein_g');
+  const rawC = rawValue('carbs_g');
+  const rawF = rawValue('fat_g');
+  const rawS = rawValue('sugar_g');
+  const rawSat = rawValue('saturated_fat_g');
+  const p = value('protein_g');
+  const c = value('carbs_g');
+  const f = value('fat_g');
+  const e = value('energy_kcal');
+
+  if (Number.isFinite(rawSat) && Number.isFinite(rawF) && rawSat > rawF + 1) {
+    reasons.push('saturated-fat-exceeds-total-fat');
+  }
+  if (Number.isFinite(rawS) && Number.isFinite(rawC) && rawS > rawC + 1) {
+    reasons.push('sugar-exceeds-carbohydrate');
+  }
+  if (
+    [rawP, rawC, rawF].every(Number.isFinite) &&
+    rawP + rawC + rawF > 105
+  ) {
+    reasons.push('macros-exceed-100g');
+  }
+
+  let energyCheck = 'unknown';
+  if ([e, p, c, f].every(Number.isFinite)) {
+    const estimated = p * 4 + c * 4 + f * 9;
+    const tolerance = Math.max(70, e * 0.2);
+    energyCheck = Math.abs(estimated - e) <= tolerance ? 'consistent' : 'inconsistent';
+    if (energyCheck === 'inconsistent') reasons.push('energy-macro-mismatch');
+  }
+  return { valid: reasons.length === 0, energyCheck, reasons };
+}
+
+/**
  * Enough structured nutrition to treat as official label (not ingredient guess).
  * @param {Record<string, unknown> | null | undefined} nutrition
  * @param {string} [labelText]
@@ -1258,6 +1405,7 @@ export function isConfidentLabelNutrition(nutrition, labelText = '') {
   if (!hasPackLabelSection(labelText)) return false;
   const n = sanitizeNutritionPer100g(nutrition);
   if (!n) return false;
+  if (!assessNutritionCoherence(nutrition).valid) return false;
 
   const fullTable = hasFullNutritionTable(labelText);
   const explicitKcal = extractExplicitKcalValues(labelText);

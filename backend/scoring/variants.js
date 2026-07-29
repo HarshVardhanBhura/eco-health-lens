@@ -4,6 +4,7 @@ import { inferNutritionFromIngredients } from './ingredientInference.js';
 import {
   parseVariantBlocks,
   detectVariantsFromTitle,
+  isComboProductTitle,
   collectAllNutritionBlocks,
   assignBlocksToTitleVariants,
   dedupeNutritionBlocks,
@@ -180,7 +181,7 @@ export function buildMultiVariantAnalysis(baseMerged, ocrText = '', title = '', 
         barcode: ocrMatch.barcode || block.barcode,
       };
     });
-  } else if (ocrBlocks.length >= 2) {
+  } else if (isComboProductTitle(title) && ocrBlocks.length >= 2) {
     blocks = ocrBlocks;
   }
   if (blocks.length < 2) return null;

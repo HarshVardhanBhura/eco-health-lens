@@ -83,7 +83,29 @@ Icons are written to `extension/icons/`.
 
 Wait ~1–2s for the badge; click it to open the **side panel**.
 
-API URL: edit `extension/shared/config.js` (`API_BASE_URL`) and `manifest.json` `host_permissions` for non-localhost deploys.
+API URL: the extension picks the backend automatically (see below). `manifest.json` `host_permissions` must include both localhost and your Render URL.
+
+### Dev vs production API (no manual config flipping)
+
+| How you run the extension | API used |
+|---------------------------|----------|
+| **Load unpacked** (local dev) | `http://localhost:3000` |
+| **Chrome Web Store** install | `https://ecohealth-6axx.onrender.com` |
+| **Store zip** from `npm run package:extension` | Render (forced production) |
+
+While developing with **Load unpacked**, open the side panel footer → **Backend API** dropdown to temporarily hit **Production (Render)** without editing files.
+
+Logic lives in `extension/shared/config.js` (`update_url` detection + optional override).
+
+**Chrome Web Store upload:** from repo root:
+
+```powershell
+npm run package:extension
+```
+
+Upload `dist/ecohealth-lens-extension.zip` (production API baked in).
+
+**Local dev:** keep using Load unpacked on the `extension/` folder and run `node server.js` in `backend/`.
 
 ## Keeping the backend warm (Render free tier)
 

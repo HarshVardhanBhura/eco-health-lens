@@ -10,6 +10,7 @@ import {
   sanitizeNutritionPer100g,
   hasCoreNutritionForScore,
   isRealNutriscoreGrade,
+  extractSaturatedFatRange,
 } from '../scoring/nutritionParse.js';
 import { sanitizeIngredientsText } from '../scoring/ingredients.js';
 import { extractFromProductImages } from './imageOcr.js';
@@ -178,6 +179,25 @@ function applyImageExtraction(merged, sources, imageData) {
   const mergedFields = nutritionFieldCount(merged.nutrition);
 
   const labelText = imageData.text || '';
+  const compositionText = imageData.compositionText || '';
+  const packText = `${labelText}\n${compositionText}`;
+  if (
+    /\bpalmolein\b/i.test(packText) &&
+    /batch|specific\s+type\s+of\s+oil|rice\s+bran/i.test(packText)
+  ) {
+    merged.palmOilBatchDependent = true;
+    if (!/\bpalm(?:olein|\s+oil)\b/i.test(merged.ingredientsText || '')) {
+      merged.ingredientsText = `${merged.ingredientsText || ''}, Palmolein (batch-dependent oil)`.replace(
+        /^,\s*/,
+        ''
+      );
+    }
+  }
+  const saturatedFatRange = extractSaturatedFatRange(labelText);
+  if (saturatedFatRange) {
+    merged.saturatedFatRangeG = saturatedFatRange;
+    if (imgNutrition) imgNutrition.saturated_fat_g = saturatedFatRange[1];
+  }
 
   if (
     (imgNutrition && isConfidentLabelNutrition(imgNutrition, labelText)) ||

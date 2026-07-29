@@ -730,9 +730,31 @@ function initRefreshButton() {
   });
 }
 
+function initApiDevBar() {
+  const bar = $('api-dev-bar');
+  const select = $('api-mode-select');
+  if (!bar || !select) return;
+
+  chrome.runtime.sendMessage({ type: 'GET_API_CONFIG' }, (response) => {
+    if (chrome.runtime.lastError || !response?.ok || !response.canOverride) return;
+    bar.classList.remove('hidden');
+    select.value = response.mode === 'production' ? 'production' : 'development';
+    select.addEventListener('change', () => {
+      const mode = select.value;
+      chrome.runtime.sendMessage({ type: 'SET_API_OVERRIDE', mode }, (res) => {
+        if (chrome.runtime.lastError || !res?.ok) return;
+        if (activePanelTabId != null) {
+          requestFreshAnalysis(activePanelTabId);
+        }
+      });
+    });
+  });
+}
+
 initGradePopover();
 initRefreshButton();
 initTabSwitchGuard();
+initApiDevBar();
 load();
 
 chrome.runtime.onMessage.addListener((message) => {

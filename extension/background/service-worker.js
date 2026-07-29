@@ -2,9 +2,9 @@
  * MV3 service worker — cache, API, side panel (tab-scoped).
  */
 
-import { API_BASE_URL } from '../shared/config.js';
+import { getApiBaseUrl, getApiMode, API_BASE_URL_OVERRIDE_KEY } from '../shared/config.js';
 
-const CACHE_PREFIX = 'analysis:v73:';
+const CACHE_PREFIX = 'analysis:v74:';
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const PANEL_CONTEXT_KEY = 'panelContext';
@@ -213,7 +213,8 @@ async function wakeBackend() {
   if (wakeInFlight) return wakeInFlight;
   wakeInFlight = (async () => {
     try {
-      await fetch(`${API_BASE_URL}/v1/health`, { signal: AbortSignal.timeout(90_000) });
+      const base = await getApiBaseUrl();
+      await fetch(`${base}/v1/health`, { signal: AbortSignal.timeout(90_000) });
       lastWakeAt = Date.now();
     } catch (e) {
       console.warn('[EcoHealth] backend wake', e?.message || e);
@@ -226,10 +227,11 @@ async function wakeBackend() {
 
 async function fetchAnalysis(payload) {
   await wakeBackend();
+  const base = await getApiBaseUrl();
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(`${API_BASE_URL}/v1/analyze`, {
+      const res = await fetch(`${base}/v1/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -261,7 +263,7 @@ async function clearCachedAsin(asin) {
  * @param {import('../shared/types.js').ProductPayload} payload
  * @param {number | undefined} tabId
  */
-async function analyzeProduct(payload, tabId, forceRefresh = false) {
+async function analyzeProduct(payload, tabId, forceRefresh = false, publish = true) {
   if (forceRefresh && payload?.asin) {
     await clearCachedAsin(payload.asin);
   }
@@ -270,7 +272,7 @@ async function analyzeProduct(payload, tabId, forceRefresh = false) {
     if (cached) {
       console.info('[EcoHealth] extension cache hit for', payload.asin);
       const cachedResult = { ...cached, _fromExtensionCache: true };
-      if (tabId != null) {
+      if (tabId != null && publish) {
         await setTabAnalysis(tabId, { asin: payload.asin, result: cachedResult, payload });
         try {
           chrome.tabs.sendMessage(tabId, {
@@ -299,7 +301,7 @@ async function analyzeProduct(payload, tabId, forceRefresh = false) {
     (result.confidence && result.confidence !== 'low' && result.enrichment?.nutritionSource !== 'ingredient_estimate');
   if (cacheable) await setCached(payload.asin, result);
 
-  if (tabId != null) {
+  if (tabId != null && publish) {
     await setTabAnalysis(tabId, { asin: payload.asin, result, payload });
     try {
       chrome.tabs.sendMessage(tabId, {
@@ -343,12 +345,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'ANALYZE_PRODUCT') {
     const tabId = sender.tab?.id;
-    analyzeProduct(message.payload, tabId, Boolean(message.forceRefresh))
+    analyzeProduct(
+      message.payload,
+      tabId,
+      Boolean(message.forceRefresh),
+      message.publish !== false
+    )
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) => {
         console.error('[EcoHealth] analyze failed', err);
         sendResponse({ ok: false, error: String(err.message || err) });
       });
+    return true;
+  }
+
+  if (message.type === 'PUBLISH_ANALYSIS_RESULT') {
+    const tabId = sender.tab?.id;
+    if (tabId == null || !message.result || !message.asin) {
+      sendResponse({ ok: false, error: 'Missing tab, ASIN, or result' });
+      return false;
+    }
+    (async () => {
+      await setTabAnalysis(tabId, {
+        asin: message.asin,
+        result: message.result,
+        payload: message.payload,
+      });
+      sendResponse({ ok: true });
+    })().catch((e) => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
 
@@ -401,6 +425,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const ctx = await getPanelContext();
       sendResponse({ ok: true, ...ctx });
+    })();
+    return true;
+  }
+
+  if (message.type === 'GET_API_CONFIG') {
+    (async () => {
+      const baseUrl = await getApiBaseUrl();
+      const mode = await getApiMode();
+      const canOverride = !chrome.runtime.getManifest().update_url;
+      sendResponse({ ok: true, baseUrl, mode, canOverride });
+    })();
+    return true;
+  }
+
+  if (message.type === 'SET_API_OVERRIDE' && message.mode) {
+    (async () => {
+      if (chrome.runtime.getManifest().update_url) {
+        sendResponse({ ok: false, error: 'Store installs always use production API.' });
+        return;
+      }
+      const mode = message.mode;
+      if (mode === 'production' || mode === 'development') {
+        await chrome.storage.local.set({ [API_BASE_URL_OVERRIDE_KEY]: mode });
+      } else if (mode === 'auto') {
+        await chrome.storage.local.remove(API_BASE_URL_OVERRIDE_KEY);
+      }
+      const baseUrl = await getApiBaseUrl();
+      sendResponse({ ok: true, baseUrl, mode: await getApiMode() });
     })();
     return true;
   }

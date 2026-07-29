@@ -248,5 +248,25 @@ export async function extractLabelRegionBuffers(input, options = {}) {
     );
   }
 
+  // Focused center-right nutrition grid. On full back-of-pack photos the table
+  // is often only a quarter of the frame; broad crops leave digits too small
+  // even after upscaling. Keep enough margin for row names and both columns.
+  const tableLeft = Math.floor(w * 0.49);
+  const tableTop = Math.floor(h * 0.39);
+  const tableW = Math.min(w - tableLeft, Math.floor(w * 0.29));
+  const tableH = Math.min(h - tableTop, Math.floor(h * 0.31));
+  if (tableW >= 260 && tableH >= 260) {
+    regions.push(
+      await sharp(input)
+        .extract({
+          left: tableLeft,
+          top: tableTop,
+          width: tableW,
+          height: tableH,
+        })
+        .toBuffer()
+    );
+  }
+
   return regions;
 }

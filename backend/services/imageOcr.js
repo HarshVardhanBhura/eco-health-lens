@@ -235,9 +235,14 @@ function pickNutritionWinner(state, selectedImageId, selectedOnly) {
       .filter((p) => p.imageId === selectedImageId && p.nutrition)
       .sort(
         (a, b) =>
-          (b.confident ? 10 : 0) +
+          (b.ocrScore || 0) +
+          (b.rowEvidence || 0) * 15 +
+          (b.confident ? 20 : 0) +
           b.count -
-          ((a.confident ? 10 : 0) + a.count)
+          ((a.ocrScore || 0) +
+            (a.rowEvidence || 0) * 15 +
+            (a.confident ? 20 : 0) +
+            a.count)
       )[0];
     if (fromSelected?.nutrition) {
       const labelText = fromSelected.text || combinedText;
@@ -290,11 +295,15 @@ function pickNutritionWinner(state, selectedImageId, selectedOnly) {
       const scoreA =
         (a.ocrScore || 0) +
         (hasFullNutritionTable(a.text || '') ? 50 : 0) +
+        (a.rowEvidence || 0) * 15 +
+        (a.nutritionImage ? 30 : 0) +
         (a.confident ? 20 : 0) +
         a.count;
       const scoreB =
         (b.ocrScore || 0) +
         (hasFullNutritionTable(b.text || '') ? 50 : 0) +
+        (b.rowEvidence || 0) * 15 +
+        (b.nutritionImage ? 30 : 0) +
         (b.confident ? 20 : 0) +
         b.count;
       return scoreB - scoreA;
@@ -326,27 +335,87 @@ function applyOcrText(state, text, imageId = null, options = {}) {
     state.perImageBlocks.push(b);
   }
 
-  const nutrition = parseBestNutritionBlock(text);
+  let nutrition = parseBestNutritionBlock(text);
+  const supplemental = options.supplementalNutrition;
+  if (nutrition && supplemental && (options.supplementalRowEvidence || 0) >= 3) {
+    const primaryEnergy = Number(nutrition.energy_kcal);
+    const supplementalEnergy = Number(supplemental.energy_kcal);
+    const sameTable =
+      !Number.isFinite(primaryEnergy) ||
+      !Number.isFinite(supplementalEnergy) ||
+      Math.abs(primaryEnergy - supplementalEnergy) <= Math.max(15, primaryEnergy * 0.04);
+    if (sameTable) {
+      // Supplement only fields the selected nutrition read missed. Both reads
+      // come from the same image and agree on energy, so this recovers faint
+      // rows without allowing a second OCR pass to overwrite stronger values.
+      nutrition = { ...supplemental, ...nutrition };
+      const primarySugar = Number(nutrition.sugar_g);
+      const primaryAdded = Number(nutrition.added_sugar_g);
+      const supplementalSugar = Number(supplemental.sugar_g);
+      if (
+        Number.isFinite(primarySugar) &&
+        Number.isFinite(primaryAdded) &&
+        Math.abs(primarySugar - primaryAdded) <= 0.05 &&
+        Number.isFinite(supplementalSugar) &&
+        supplementalSugar >= primaryAdded &&
+        supplementalSugar > primarySugar
+      ) {
+        // Some partial reads see only Added Sugars, which the parser copies to
+        // total sugar. A row-supported companion read can restore the missing
+        // total while preserving the primary added-sugar value.
+        nutrition.sugar_g = supplementalSugar;
+      }
+    }
+  }
+  if (
+    nutrition &&
+    nutrition.carbs_g == null &&
+    nutrition.energy_kcal != null &&
+    nutrition.protein_g != null &&
+    nutrition.fat_g != null
+  ) {
+    const implied =
+      (Number(nutrition.energy_kcal) -
+        Number(nutrition.protein_g) * 4 -
+        Number(nutrition.fat_g) * 9) /
+      4;
+    if (implied >= 0 && implied <= 90) {
+      nutrition.carbs_g = Math.round(implied * 10) / 10;
+      nutrition._carbsRecoveredFromEnergy = true;
+    }
+  }
   const count = nutritionFieldCount(nutrition);
   const labelChunk = hasPackLabelSection(text);
   const labelScore = scoreLabelOcrText(text);
+  const anchoredParse =
+    labelScore.nutrition?.energy_kcal != null &&
+    (labelScore.rowEvidence || 0) >= 1 &&
+    nutritionFieldCount(labelScore.nutrition) >= 3;
 
   const tableLike =
-    labelChunk || hasFullNutritionTable(text) || (labelScore.score || 0) >= 40;
+    labelChunk ||
+    hasFullNutritionTable(text) ||
+    (labelScore.score || 0) >= 40 ||
+    anchoredParse;
+  const effectiveOcrScore = anchoredParse
+    ? Math.max(labelScore.score || 0, 60 + nutritionFieldCount(labelScore.nutrition) * 5)
+    : labelScore.score || 0;
   if (nutrition && count > 0 && tableLike) {
     state.perImageNutrition.push({
-      nutrition: labelScore.nutrition || nutrition,
-      count: nutritionFieldCount(labelScore.nutrition || nutrition),
+      nutrition,
+      count: nutritionFieldCount(nutrition),
       imageId,
       text,
       labelChunk: labelChunk || hasFullNutritionTable(text),
-      confident: labelScore.confident || isConfidentLabelNutrition(labelScore.nutrition || nutrition, text),
-      ocrScore: labelScore.score,
+      confident: labelScore.confident || isConfidentLabelNutrition(nutrition, text),
+      ocrScore: effectiveOcrScore,
+      rowEvidence: labelScore.rowEvidence || 0,
+      nutritionImage: Boolean(options.nutritionImage),
     });
   }
 
   const score =
-    labelScore.score ||
+    effectiveOcrScore ||
     count + (labelChunk ? 3 : 0) + (options.nutritionImage ? 4 : 0) + (nutrition?.energy_kcal ? 2 : 0);
   const bestScore =
     (state.bestOcrScore || 0) +
@@ -357,14 +426,23 @@ function applyOcrText(state, text, imageId = null, options = {}) {
 
   const strongParse = count >= 3 || (labelScore.score || 0) >= 50;
   if (nutrition && (labelChunk || hasFullNutritionTable(text) || strongParse) && score > bestScore) {
-    state.bestNutrition = labelScore.nutrition || nutrition;
+    state.bestNutrition = nutrition;
     state.bestCount = nutritionFieldCount(state.bestNutrition);
     state.bestNutritionImageId = imageId;
     state.bestFromLabelChunk = labelChunk || hasFullNutritionTable(text);
     state.bestNutritionImage = Boolean(options.nutritionImage);
-    state.bestOcrScore = labelScore.score;
+    state.bestOcrScore = effectiveOcrScore;
+    state.bestRowEvidence = labelScore.rowEvidence || 0;
   }
 
+  collectBarcodesFromText(text, state.barcodesFound);
+  const ing = sanitizeIngredientsText(extractIngredientsFromOcr(text));
+  if (ing.length > state.ingredientsText.length) state.ingredientsText = ing;
+}
+
+function applyCompositionText(state, text) {
+  if (!text?.trim()) return;
+  state.compositionText += `\n${text}`;
   collectBarcodesFromText(text, state.barcodesFound);
   const ing = sanitizeIngredientsText(extractIngredientsFromOcr(text));
   if (ing.length > state.ingredientsText.length) state.ingredientsText = ing;
@@ -469,6 +547,8 @@ export async function extractFromProductImages(images, options = {}) {
       bestFromLabelChunk: false,
       bestNutritionImage: false,
       bestOcrScore: 0,
+      bestRowEvidence: 0,
+      compositionText: '',
       ingredientsText: '',
       perImageBlocks: [],
       perImageNutrition: [],
@@ -519,7 +599,9 @@ export async function extractFromProductImages(images, options = {}) {
         sc.confident &&
         sc.nutrition?.fat_g != null &&
         nutritionFieldCount(sc.nutrition) >= 5;
-      if (flatComplete) return { text: flat, nutritionImage: true };
+      if (flatComplete) {
+        return { text: flat, compositionText: flat, nutritionImage: true };
+      }
 
       const hasSignal = NUTRITION_TEXT_HINT.test(flat) || sc.score >= 30;
       let lightOnDark = Boolean(opts.preferInvert);
@@ -543,15 +625,34 @@ export async function extractFromProductImages(images, options = {}) {
         labelEscalations < MAX_LABEL_ESCALATIONS &&
         !overOcrBudget(deadline);
       if (!worthEscalate || !canEscalate) {
-        return { text: flat, nutritionImage: labelImage };
+        return { text: flat, compositionText: flat, nutritionImage: labelImage };
       }
       labelEscalations += 1;
       console.info('[EcoHealth] escalating image to label OCR:', url.slice(-40), `flatScore=${sc.score}`, lightOnDark ? 'lightOnDark' : '');
-      const labelText = await recognizeLabelImage(worker, buffer, url, deadline);
+      const labelResult = await recognizeLabelImage(worker, buffer, url, deadline, {
+        returnDetails: true,
+        backOfPack: imageRole === 'back_of_pack',
+      });
+      const labelText = labelResult.text || '';
       const labelScore = scoreLabelOcrText(labelText);
-      return labelScore.score >= sc.score
-        ? { text: labelText, nutritionImage: true }
-        : { text: flat, nutritionImage: labelImage };
+      const compositionText = [flat, labelResult.compositionText].filter(Boolean).join('\n');
+      const consensusNutrition = labelResult.consensusNutrition || null;
+      const labelHasAnchoredNutrition = labelScore.nutrition?.energy_kcal != null;
+      return labelText.trim() && (labelScore.score >= sc.score || labelHasAnchoredNutrition)
+        ? {
+            text: labelText,
+            compositionText,
+            nutritionImage: true,
+            supplementalNutrition: consensusNutrition,
+            supplementalRowEvidence: consensusNutrition ? 3 : 0,
+          }
+        : {
+            text: flat,
+            compositionText,
+            nutritionImage: labelImage,
+            supplementalNutrition: consensusNutrition,
+            supplementalRowEvidence: consensusNutrition ? 3 : 0,
+          };
     };
     const bufferedUrls = new Set(
       imageBuffers.map((b) => b.url).filter(Boolean)
@@ -598,6 +699,9 @@ export async function extractFromProductImages(images, options = {}) {
         bufImg.imageRole === 'back_of_pack';
       ocrAttempts += 1;
       let rawText;
+      let compositionText = '';
+      let supplementalNutrition = null;
+      let supplementalRowEvidence = 0;
       let nutritionImage = labelImage;
       const perImageMs =
         bufImg.imageRole === 'nutrition_table' || bufImg.imageRole === 'back_of_pack'
@@ -614,6 +718,9 @@ export async function extractFromProductImages(images, options = {}) {
           { preferInvert: Boolean(bufImg.preferInvert) }
         );
         rawText = r.text;
+        compositionText = r.compositionText || '';
+        supplementalNutrition = r.supplementalNutrition || null;
+        supplementalRowEvidence = r.supplementalRowEvidence || 0;
         nutritionImage = r.nutritionImage;
       } catch (e) {
         if (e instanceof OcrTimeoutError) {
@@ -635,10 +742,17 @@ export async function extractFromProductImages(images, options = {}) {
         state,
         normalizeOcrText(rawText),
         amazonImageIdFromUrl(bufImg.url || ''),
-        { nutritionImage }
+        { nutritionImage, supplementalNutrition, supplementalRowEvidence }
       );
+      applyCompositionText(state, compositionText);
       const strongLabel = state.perImageNutrition.find(
-        (p) => p.confident && p.nutrition?.energy_kcal > 0
+        (p) =>
+          p.confident &&
+          p.nutritionImage &&
+          p.nutrition?.energy_kcal > 0 &&
+          p.count >= 6 &&
+          p.rowEvidence >= 5 &&
+          p.ocrScore >= 120
       );
       if (strongLabel) {
         console.info('[EcoHealth] Found confident nutrition table, skipping remaining buffers');
@@ -684,11 +798,17 @@ export async function extractFromProductImages(images, options = {}) {
       const labelImage = isLikelyNutritionImage(img);
       ocrAttempts += 1;
       let rawText;
+      let compositionText = '';
+      let supplementalNutrition = null;
+      let supplementalRowEvidence = 0;
       let nutritionImage = labelImage;
       const imgDeadline = Math.min(deadline, Date.now() + PER_IMAGE_OCR_MS);
       try {
         const r = await ocrWithEscalation(buffer, img.url, labelImage, imgDeadline);
         rawText = r.text;
+        compositionText = r.compositionText || '';
+        supplementalNutrition = r.supplementalNutrition || null;
+        supplementalRowEvidence = r.supplementalRowEvidence || 0;
         nutritionImage = r.nutritionImage;
       } catch (e) {
         if (e instanceof OcrTimeoutError) {
@@ -706,19 +826,29 @@ export async function extractFromProductImages(images, options = {}) {
       ocrSuccess += 1;
       applyOcrText(state, normalizeOcrText(rawText), amazonImageIdFromUrl(img.url), {
         nutritionImage,
+        supplementalNutrition,
+        supplementalRowEvidence,
       });
+      applyCompositionText(state, compositionText);
 
-      if (dedupeNutritionBlocks(state.perImageBlocks).length >= 3) break;
       if (
-        nutritionFieldCount(state.bestNutrition) >= 4 &&
+        nutritionFieldCount(state.bestNutrition) >= 6 &&
+        state.bestRowEvidence >= 5 &&
         isConfidentLabelNutrition(state.bestNutrition, state.combinedText)
       ) {
         break;
       }
     }
 
-    let { combinedText, bestNutrition, bestCount, ingredientsText, perImageBlocks, barcodesFound } =
-      state;
+    let {
+      combinedText,
+      compositionText,
+      bestNutrition,
+      bestCount,
+      ingredientsText,
+      perImageBlocks,
+      barcodesFound,
+    } = state;
 
     const winner = pickNutritionWinner(state, selectedImageId, ocrSelectedOnly);
     if (winner) {
@@ -812,6 +942,7 @@ export async function extractFromProductImages(images, options = {}) {
 
     return {
       text: combinedText,
+      compositionText,
       nutrition: bestNutrition,
       barcode,
       barcodes: [...barcodesFound],

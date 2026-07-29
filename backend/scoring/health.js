@@ -67,6 +67,7 @@ export function scoreMacros(nutrition) {
     { name: 'Protein', key: 'protein_g', ref: DAILY_REF.protein_g, dir: 'higher_better', unit: 'g' },
     { name: 'Carbs', key: 'carbs_g', ref: DAILY_REF.carbs_g, dir: 'lower_better', unit: 'g' },
     { name: 'Fat', key: 'fat_g', ref: DAILY_REF.fat_g, dir: 'lower_better', unit: 'g' },
+    { name: 'Saturated fat', key: 'saturated_fat_g', ref: DAILY_REF.saturated_fat_g, dir: 'lower_better', unit: 'g' },
     { name: 'Fiber', key: 'fiber_g', ref: DAILY_REF.fiber_g, dir: 'higher_better', unit: 'g' },
     { name: 'Sugar', key: 'sugar_g', ref: DAILY_REF.sugar_g, dir: 'lower_better', unit: 'g' },
     { name: 'Salt', key: 'salt_g', ref: DAILY_REF.salt_g, dir: 'lower_better', unit: 'g' },
@@ -189,6 +190,20 @@ export function buildHealthRationale(merged, additiveResult, components) {
     rationale.push({
       type: 'neutral',
       text: 'Pack label detected in product images — ingredients from label; nutrition table partially used.',
+    });
+  }
+
+  if (Array.isArray(merged.saturatedFatRangeG) && merged.saturatedFatRangeG.length === 2) {
+    const [min, max] = merged.saturatedFatRangeG;
+    rationale.push({
+      type: 'neutral',
+      text: `Saturated fat is batch-dependent (${min}–${max}g per 100g); score uses the conservative ${max}g value.`,
+    });
+  }
+  if (merged.palmOilBatchDependent) {
+    rationale.push({
+      type: 'negative',
+      text: 'Palmolein may be used depending on the batch/oil symbol printed on the pack.',
     });
   }
 

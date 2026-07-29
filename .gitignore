@@ -8,3 +8,4 @@ backend/data/tmp-*/
 *.log
 .env
 ecohealth-lens-*.zip
+dist/

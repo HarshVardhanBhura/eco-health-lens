@@ -87,17 +87,11 @@ export function splitIngredients(text) {
  * @param {string} token
  */
 function normalizeIngredientToken(token) {
-  // Remove nested parentheses properly (e.g. "Acidity regulators (501(i) & 500(i))")
-  let prev;
-  let current = token;
-  do {
-    prev = current;
-    current = current.replace(/\([^()]*\)/g, ' ');
-  } while (current !== prev);
-
-  return current
+  // Keep sub-ingredients inside parentheses. Removing their contents used to
+  // hide important signals such as "Vegetable oil (Palmolein, Sunflower oil)".
+  return token
     .toLowerCase()
-    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[()[\]]/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[:\s]+/, '') // Remove leading colons/spaces if split after a period
     .trim();

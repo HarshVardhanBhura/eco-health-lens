@@ -2181,9 +2181,6 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
         role: imageRole,
         preprocessed: needsLabelBoost,
       });
-      // #region agent log
-      fetch('http://127.0.0.1:7309/ingest/672fd286-8449-46a9-ad9f-7c622e7e27c9',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'9ae942'},body:JSON.stringify({sessionId:'9ae942',runId:'ux-url',hypothesisId:'H1',location:'amazon-in-bundle.js:buffer',message:'ocr buffer dims',data:{id,urlSuffix:(img.url||'').slice(-48),w:clarity.width,h:clarity.height,role:imageRole,ux:/_UX/i.test(img.url||''),sl:/_SL/i.test(img.url||''),bytes:blob.size},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
       if (clarity.rating === 'low' || !clarity.fullRes) {
         console.warn(
           '[EcoHealth] Low-resolution image for OCR — expect poor label reads:',
@@ -2486,10 +2483,10 @@ async function loadSelectors() {
   return selectorRegistry;
 }
 
-function requestAnalysis(payload, forceRefresh = false) {
+function requestAnalysis(payload, forceRefresh = false, publish = true) {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage(
-      { type: 'ANALYZE_PRODUCT', payload, forceRefresh },
+      { type: 'ANALYZE_PRODUCT', payload, forceRefresh, publish },
       (response) => {
         if (chrome.runtime.lastError) {
           console.warn('[EcoHealth]', chrome.runtime.lastError.message);
@@ -2848,10 +2845,6 @@ function startLandingImageWatcher(selectors) {
         }
       }
 
-      // #region agent log
-      fetch('http://127.0.0.1:7309/ingest/672fd286-8449-46a9-ad9f-7c622e7e27c9',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'9ae942'},body:JSON.stringify({sessionId:'9ae942',runId:'gallery-click',hypothesisId:'H7',location:'amazon-in-bundle.js:galleryAccept',message:'gallery reanalyze start',data:{id,reason,urlSuffix:(url||'').slice(-60),rawSuffix:(rawUrl||'').slice(-48)},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
-
       const alt =
         document.querySelector('#landingImage, #imgBlkFront, #ivLargeImage img')?.getAttribute('alt') ||
         '';
@@ -2898,7 +2891,8 @@ function startLandingImageWatcher(selectors) {
         );
       }
 
-      const result = await requestAnalysis(freshPayload, true);
+      // Provisional: don't overwrite the panel until the quality guard accepts it.
+      const result = await requestAnalysis(freshPayload, true, false);
       if (result) {
         if (!shouldAcceptGalleryReanalysis(lastAnalysis.result, result)) {
           console.info(
@@ -2914,6 +2908,14 @@ function startLandingImageWatcher(selectors) {
         }
         lastAnalysis = { result, payload: freshPayload };
         updateBadge(result);
+        chrome.runtime
+          .sendMessage({
+            type: 'PUBLISH_ANALYSIS_RESULT',
+            asin: freshPayload.asin,
+            result,
+            payload: freshPayload,
+          })
+          .catch(() => {});
         galleryWatcherLastImageId = id;
         if (
           freshPayload.ocrSelectedOnly &&

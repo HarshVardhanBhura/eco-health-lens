@@ -1,0 +1,45 @@
+{
+  "name": "Uncle Chipps Spicy Treat, 80gm Pouch",
+  "asin": "B0D6R18SNC",
+  "url": "https://amzn.in/d/0gP46eHC",
+  "ingredientsText": "Potato, Edible Vegetable Oil (Palmolein, Sunflower Oil), Seasoning (Sugar, Iodised Salt, Spices and Condiments, Acidity Regulators (330, 334, 296), Maltodextrin, Edible Starch, Milk Solids)",
+  "expectedAdditiveFlags": ["Palm Oil"],
+  "expectedVariantCount": 0,
+  "ocrSamples": [
+    {
+      "label": "single label with batch-dependent saturated fat",
+      "text": "NUTRITIONAL INFORMATION\nSERVE SIZE 20g\nNutrients Per 100g %RDA Per Serve\nEnergy 536 kcal 5%\nProtein 6.8g\nCarbohydrate 54.2g\nTotal Sugars 1.2g\nAdded Sugars 0.3g 0.1%\nTotal Fat 32.4g 10%\nSaturated Fat 14.6g 13%\nOR\n7.4g 7%\nTrans Fat 0.1g 1%\nSodium 897mg 9%",
+      "expected": {
+        "energy_kcal": [536, 1],
+        "protein_g": [6.8, 0.2],
+        "carbs_g": [54.2, 0.5],
+        "sugar_g": [1.2, 0.2],
+        "fat_g": [32.4, 0.5],
+        "saturated_fat_g": [14.6, 0.2],
+        "sodium_mg": [897, 5]
+      }
+    },
+    {
+      "label": "duplicate OCR read of same physical label",
+      "text": "NUTRITIONAL INFORMATION\nNutrients Per 100g\nEnergy 536 kcal\nProtein 6.8g\nCarbohydrate 54.2g\nTotal Sugars 1.2g\nTotal Fat 32.4g\nSaturated Fat 7.4g\nTrans Fat 0.1g\nSodium 897mg",
+      "expected": {
+        "energy_kcal": [536, 1],
+        "fat_g": [32.4, 0.5],
+        "sodium_mg": [897, 5]
+      }
+    },
+    {
+      "label": "garbled Energy row must beat plausible number-run energy",
+      "text": "Nutrition Information\nNutrients Per 100g %RDA Per Serve\nEne 536 heal\nProtein 689\nCargonydrate 5429\nTotel Sugars 129\nAdded Sugars 039\nTod Fal 3249\nSolrated Fal 1469\nOR\n74g\nTrans Fat 019\nSodium 897 mg",
+      "expected": {
+        "energy_kcal": [536, 1],
+        "protein_g": [6.8, 0.2],
+        "carbs_g": [54.2, 0.5],
+        "sugar_g": [1.2, 0.2],
+        "fat_g": [32.4, 0.5],
+        "saturated_fat_g": [14.6, 0.2],
+        "sodium_mg": [897, 5]
+      }
+    }
+  ]
+}

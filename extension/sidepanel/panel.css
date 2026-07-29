@@ -532,6 +532,34 @@ h2 {
   margin: 0 0 4px;
 }
 
+.api-dev-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.api-dev-bar label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.api-dev-bar select {
+  flex: 1;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
 .sources {
   font-style: italic;
 }

@@ -4,6 +4,7 @@ import {
   nutritionFieldCount,
   hasFullNutritionTable,
   isConfidentLabelNutrition,
+  assessNutritionCoherence,
 } from '../scoring/nutritionParse.js';
 import {
   extractLabelRegionBuffers,
@@ -79,6 +80,9 @@ export function scoreLabelOcrText(text) {
   const nutrition = parseBestNutritionBlock(norm);
   const fields = nutritionFieldCount(nutrition);
   let score = fields * 15;
+  const coherence = assessNutritionCoherence(nutrition);
+  if (!coherence.valid) score -= 100;
+  else if (coherence.energyCheck === 'consistent') score += 30;
   if (hasFullNutritionTable(norm)) score += 50;
   if (/nutrition/i.test(norm) && /per\s*100/i.test(norm)) score += 20;
   if (norm.length > 80) score += Math.min(15, Math.floor(norm.length / 120));
@@ -97,6 +101,36 @@ export function scoreLabelOcrText(text) {
     }
   }
   score += Math.min(6, structuredRows) * 10;
+
+  // Reward values that are visibly anchored to their own nutrient row. A
+  // parser can otherwise assemble a plausible macro set from free-floating
+  // %RDA / serving-column numbers. Decimal-drop repairs (324 -> 32.4) count.
+  const rowDefs = [
+    ['energy_kcal', /energy|kcal/i],
+    ['protein_g', /protein/i],
+    ['carbs_g', /carboh|carb\b/i],
+    ['sugar_g', /total\s*sugars?/i],
+    ['fat_g', /total\s*fat/i],
+    ['saturated_fat_g', /saturat/i],
+    ['sodium_mg', /sodium/i],
+  ];
+  let rowEvidence = 0;
+  for (const [key, rowRe] of rowDefs) {
+    const target = Number(nutrition?.[key]);
+    if (!Number.isFinite(target)) continue;
+    const lines = norm.split(/\n/).filter((line) => rowRe.test(line));
+    const supported = lines.some((line) => {
+      const nums = (line.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+      return nums.some((raw) =>
+        [raw, raw / 10, raw / 100].some(
+          (v) => Math.abs(v - target) <= Math.max(key === 'energy_kcal' ? 5 : 0.25, target * 0.025)
+        )
+      );
+    });
+    if (supported) rowEvidence++;
+  }
+  score += rowEvidence * 12;
+  if (fields >= 4 && rowEvidence < Math.min(3, fields - 1)) score -= 80;
   // Many parsed fields but almost no structured rows means the values were
   // guessed from a free-floating number run — actively untrustworthy. Kill it:
   // wrong-but-plausible macros are worse than an honest partial read.
@@ -166,7 +200,7 @@ export function scoreLabelOcrText(text) {
     score -= 50;
   }
 
-  return { score, nutrition, confident, norm };
+  return { score, nutrition, confident, norm, structuredRows, rowEvidence };
 }
 
 /**
@@ -217,6 +251,11 @@ function bestScore(candidates) {
 function haveCompleteRead(candidates) {
   return candidates.some((c) => {
     if (!(c.score >= STRONG_LABEL_SCORE && (c.fields || 0) >= 5 && c.confident)) return false;
+    // One plausible OCR pass is not enough to stop scanning. Require support
+    // from a different preprocess/PSM pass unless this is an exceptionally
+    // complete, row-anchored read.
+    const support = candidateSupport(c, candidates);
+    if (support < 1 && !((c.fields || 0) >= 7 && (c.rowEvidence || 0) >= 6)) return false;
     const n = c.nutrition || {};
     // High fat without high protein on a low-carb label is usually a g→9 /
     // column-bleed false complete read of a protein-concentrate table.
@@ -244,6 +283,136 @@ function haveCompleteRead(candidates) {
     }
     return true;
   });
+}
+
+const CONSENSUS_KEYS = [
+  'energy_kcal',
+  'protein_g',
+  'carbs_g',
+  'fat_g',
+  'sugar_g',
+  'saturated_fat_g',
+  'sodium_mg',
+];
+
+/**
+ * Generic agreement between two OCR parses. It compares only overlapping
+ * nutrients, with unit-aware tolerances; no product-specific target values.
+ */
+function nutritionCandidatesAgree(a, b) {
+  const na = a?.nutrition || {};
+  const nb = b?.nutrition || {};
+  let overlap = 0;
+  let agree = 0;
+  let energyOverlap = false;
+  let energyAgree = false;
+  for (const key of CONSENSUS_KEYS) {
+    const x = Number(na[key]);
+    const y = Number(nb[key]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    overlap++;
+    const tol =
+      key === 'energy_kcal'
+        ? Math.max(12, Math.max(x, y) * 0.035)
+        : key === 'sodium_mg'
+          ? Math.max(80, Math.max(x, y) * 0.12)
+          : Math.max(1.2, Math.max(x, y) * 0.1);
+    const ok = Math.abs(x - y) <= tol;
+    if (ok) agree++;
+    if (key === 'energy_kcal') {
+      energyOverlap = true;
+      energyAgree = ok;
+    }
+  }
+  if (energyOverlap && !energyAgree) return false;
+  return overlap >= 3 && agree / overlap >= 0.75;
+}
+
+function candidateSupport(candidate, candidates) {
+  const passKey = candidate.passKey || '';
+  const supportingPasses = new Set();
+  for (const other of candidates) {
+    if (other === candidate) continue;
+    if (passKey && other.passKey === passKey) continue;
+    if (nutritionCandidatesAgree(candidate, other)) {
+      supportingPasses.add(other.passKey || `${other.psm}:${other.text?.slice(0, 20)}`);
+    }
+  }
+  return supportingPasses.size;
+}
+
+/**
+ * Pick the strongest OCR parse, preferring independently repeated nutrient
+ * values over a single high-scoring but unsupported read.
+ */
+export function selectBestLabelCandidate(candidates) {
+  if (!Array.isArray(candidates) || !candidates.length) return null;
+  // Keep row-anchored energy reads even when garbled macro digits trigger a
+  // coherence penalty. Dropping them here lets a fuller but anchorless
+  // number-run candidate invent a completely different table.
+  const plausible = candidates.filter(
+    (c) => c.score >= 40 || (c.hasEnergy && (c.rowEvidence || 0) >= 1)
+  );
+  const ranked = plausible.length ? [...plausible] : [...candidates];
+  ranked.sort(
+    (a, b) =>
+      Number(Boolean(b.hasEnergy && b.rowEvidence)) -
+        Number(Boolean(a.hasEnergy && a.rowEvidence)) ||
+      candidateSupport(b, ranked) - candidateSupport(a, ranked) ||
+      (b.rowEvidence || 0) - (a.rowEvidence || 0) ||
+      Number(b.hasEnergy || 0) - Number(a.hasEnergy || 0) ||
+      Number(isConcentrateShape(b.nutrition)) - Number(isConcentrateShape(a.nutrition)) ||
+      (b.fields || 0) - (a.fields || 0) ||
+      b.score - a.score
+  );
+  return ranked[0] || null;
+}
+
+function buildConsensusNutrition(best, candidates) {
+  const output = { ...(best?.nutrition || {}) };
+  for (const key of CONSENSUS_KEYS) {
+    const entries = candidates
+      .map((candidate) => ({
+        value: Number(candidate.nutrition?.[key]),
+        passKey: candidate.passKey || `${candidate.psm}:${candidate.text?.slice(0, 20)}`,
+        score: candidate.score || 0,
+      }))
+      .filter((entry) => Number.isFinite(entry.value));
+    let winner = null;
+    for (const seed of entries) {
+      const tolerance =
+        key === 'energy_kcal'
+          ? Math.max(12, seed.value * 0.035)
+          : key === 'sodium_mg'
+            ? Math.max(80, seed.value * 0.12)
+            : Math.max(1.2, seed.value * 0.1);
+      const members = entries.filter((entry) => Math.abs(entry.value - seed.value) <= tolerance);
+      const passes = new Set(members.map((entry) => entry.passKey));
+      const sortedValues = members.map((entry) => entry.value).sort((a, b) => a - b);
+      const median = sortedValues[Math.floor(sortedValues.length / 2)];
+      const representative = [...members].sort(
+        (a, b) => Math.abs(a.value - median) - Math.abs(b.value - median) || b.score - a.score
+      )[0]?.value;
+      const candidate = {
+        support: passes.size,
+        // Keep a value actually read by OCR; averaging can invent 15.0 from
+        // repeated 14.6 and a nearby noisy read.
+        value: representative,
+        score: members.reduce((sum, entry) => sum + entry.score, 0),
+      };
+      if (
+        !winner ||
+        candidate.support > winner.support ||
+        (candidate.support === winner.support && candidate.score > winner.score)
+      ) {
+        winner = candidate;
+      }
+    }
+    if (winner?.support >= 2) {
+      output[key] = Math.round(winner.value * 10) / 10;
+    }
+  }
+  return output;
 }
 
 /** Protein concentrates: high protein with low carbs/fat — not chip OCR "69g". */
@@ -276,6 +445,9 @@ async function collectLabelOcrCandidates(worker, working, url, modes = ['6', '4'
         hasEnergy: scored.nutrition?.energy_kcal != null,
         confident: scored.confident,
         nutrition: scored.nutrition,
+        structuredRows: scored.structuredRows,
+        rowEvidence: scored.rowEvidence,
+        passKey: `${url}|${psm}`,
       });
     }
   }
@@ -297,6 +469,10 @@ async function collectLabelOcrCandidates(worker, working, url, modes = ['6', '4'
           fields: nutritionFieldCount(scored.nutrition),
           hasEnergy: scored.nutrition?.energy_kcal != null,
           confident: scored.confident,
+          nutrition: scored.nutrition,
+          structuredRows: scored.structuredRows,
+          rowEvidence: scored.rowEvidence,
+          passKey: `${url}|whitelist`,
         });
       }
     } finally {
@@ -317,7 +493,7 @@ async function collectFromBuffer(worker, buffer, url, modes = ['6', '4'], deadli
   return candidates;
 }
 
-export async function recognizeLabelImage(worker, buffer, url, deadline = null) {
+export async function recognizeLabelImage(worker, buffer, url, deadline = null, options = {}) {
   /** @type {Array<{ text: string, score: number, psm: string }>} */
   let candidates = [];
 
@@ -330,6 +506,25 @@ export async function recognizeLabelImage(worker, buffer, url, deadline = null) 
     } catch {
       regions = [buffer];
     }
+  }
+  // Back-of-pack photos usually place ingredients and nutrition in the right
+  // column. OCR that region first so the request budget is spent on larger
+  // table text instead of logos, illustrations and legal copy on the full bag.
+  if (options.backOfPack && regions.length > 4) {
+    // The focused mid-right band contains the nutrition grid; the taller
+    // mid-right region also includes the ingredients/footnote immediately
+    // above it. Keep broader crops as fallbacks.
+    const focusedTable = regions[regions.length - 1];
+    regions = [
+      focusedTable,
+      regions[4],
+      regions[5] || regions[1],
+      regions[1],
+      regions[0],
+      ...regions.slice(2, 4),
+    ];
+  } else if (options.backOfPack && regions.length > 1) {
+    regions = [regions[1], regions[0], ...regions.slice(2)];
   }
 
   // A mid-pass budget timeout must NOT discard the candidates gathered so far.
@@ -397,39 +592,43 @@ export async function recognizeLabelImage(worker, buffer, url, deadline = null) 
     }
   }
 
-  if (!candidates.length) return '';
+  if (!candidates.length) return options.returnDetails ? { text: '', compositionText: '' } : '';
 
   // Among plausible candidates (structure-penalised junk falls below the
   // floor), prefer the fullest table; score settles ties. If nothing clears
   // the floor, fall back to raw score so a partial read still surfaces.
-  const plausible = candidates.filter((c) => c.score >= 40);
-  if (plausible.length) {
-    // Energy anchor first (a table without kcal can't be scored), then fields
-    // (fullest table), then score. The `confident` flag is NOT used: OCR
-    // misreads can make a wrong parse look "confident" while the correct one
-    // narrowly misses the heuristic.
-    plausible.sort(
-      (a, b) =>
-        Number(b.hasEnergy || 0) - Number(a.hasEnergy || 0) ||
-        // Prefer real protein-concentrate reads (high protein + low carbs/fat)
-        // over snack OCR that glued "6.9" into "69" and looked "high protein".
-        Number(isConcentrateShape(b.nutrition)) - Number(isConcentrateShape(a.nutrition)) ||
-        (b.fields || 0) - (a.fields || 0) ||
-        b.score - a.score
-    );
-    candidates = plausible;
-  } else {
-    candidates.sort((a, b) => b.score - a.score);
-  }
-  const best = candidates[0];
-  if (best.score >= 30) {
-    console.info(
-      '[EcoHealth] label OCR best:',
-      url.slice(-40),
-      `psm=${best.psm}`,
-      `score=${best.score}`,
-      `fields=${best.fields || 0}`
-    );
-  }
-  return best.text;
+  const best = selectBestLabelCandidate(candidates);
+  console.info(
+    '[EcoHealth] label OCR best:',
+    url.slice(-40),
+    `psm=${best.psm}`,
+    `score=${best.score}`,
+    `fields=${best.fields || 0}`,
+    `energy=${best.nutrition?.energy_kcal ?? 'none'}`,
+    `rowEvidence=${best.rowEvidence || 0}`
+  );
+  if (!options.returnDetails) return best.text;
+  const consensusNutrition = buildConsensusNutrition(best, candidates);
+
+  // Nutrition OCR deliberately chooses one coherent table read. Preserve a
+  // separate composition read from the same pack image so ingredients,
+  // allergens and symbol/footnote disclosures are not discarded with the
+  // losing table candidates. This text is not fed back into nutrition parsing.
+  const compositionPattern =
+    /ingredients?|composition|allergen|contains|vegetable\s+oil|seasoning|additives?|preservatives?|specific\s+type\s+of\s+oil/i;
+  const compositionCandidates = candidates
+    .filter((c) => compositionPattern.test(c.text || ''))
+    .sort((a, b) => {
+      const hits = (c) =>
+        (c.text || '').match(
+          /ingredients?|composition|allergen|contains|vegetable\s+oil|seasoning|additives?|preservatives?|specific\s+type\s+of\s+oil/gi
+        )?.length || 0;
+      return hits(b) - hits(a) || (b.text?.length || 0) - (a.text?.length || 0);
+    });
+  const compositionText = compositionCandidates
+    .slice(0, 2)
+    .map((c) => c.text)
+    .filter((text, i, all) => text && all.indexOf(text) === i)
+    .join('\n');
+  return { text: best.text, compositionText, consensusNutrition };
 }

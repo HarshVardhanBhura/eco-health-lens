@@ -1,0 +1,7 @@
+{
+  "name": "ecohealth-lens",
+  "private": true,
+  "scripts": {
+    "package:extension": "node scripts/package-extension.mjs"
+  }
+}
