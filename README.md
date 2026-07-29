@@ -47,6 +47,26 @@ node scripts/health-check.js
 
 Optional: `npm install` only if you switch to the Fastify variant in `package.json`.
 
+#### Fresh produce nutrition (optional `USDA_FDC_API_KEY`)
+
+Fresh fruits and vegetables have no barcode, pack label, or ingredient list, so they are
+scored as whole foods using nutrition from a bundled USDA-derived table
+(`backend/data/produce-nutrition.json`, public-domain CC0 data). For produce **not** in
+that table, the backend can fall back to the live
+[USDA FoodData Central API](https://fdc.nal.usda.gov/api-guide/):
+
+1. Get a free key at [api.data.gov/signup](https://api.data.gov/signup).
+2. Set it before starting the server (or in your Render environment):
+
+```powershell
+$env:USDA_FDC_API_KEY = "your-key-here"
+node server.js
+```
+
+If the key is absent, the bundled table is still used; only uncommon items fall through to
+"limited data". Produce results carry a separate portion / daily-limit note (driven by
+natural sugar) rather than penalising the score.
+
 ### 2. Extension icons (once)
 
 ```powershell
@@ -64,6 +84,81 @@ Icons are written to `extension/icons/`.
 Wait ~1–2s for the badge; click it to open the **side panel**.
 
 API URL: edit `extension/shared/config.js` (`API_BASE_URL`) and `manifest.json` `host_permissions` for non-localhost deploys.
+
+## Keeping the backend warm (Render free tier)
+
+The production backend runs on Render's free tier (`ecohealth-6axx.onrender.com`), which **spins down after ~15 min idle** and then cold-starts in ~30–60s. That cold start is the biggest cause of "stuck loading" on the first product after a quiet period.
+
+Mitigation — a free external pinger that hits `GET /v1/health` every ~10–14 minutes so the instance rarely sleeps:
+
+**Option A — cron-job.org (free)**
+1. Create an account at https://cron-job.org.
+2. **Create cronjob** → Title: `EcoHealth keep-warm`.
+3. URL: `https://ecohealth-6axx.onrender.com/v1/health`
+4. Schedule: every **10 minutes** (Render sleeps at 15 min, so stay under it).
+5. Save and enable. The job log should show `200 OK`.
+
+**Option B — UptimeRobot (free)**
+1. Create an account at https://uptimerobot.com.
+2. **Add New Monitor** → Type: **HTTP(s)**.
+3. URL: `https://ecohealth-6axx.onrender.com/v1/health`
+4. Monitoring interval: **5 minutes** (UptimeRobot's free minimum).
+5. Create the monitor.
+
+`/v1/health` is intentionally lightweight (it does **not** load the OCR stack), so frequent pings are cheap. This keeps the instance warm during waking hours; the very first request after a long idle (e.g. overnight) may still cold-start, which the extension now surfaces as "Waking up server…" and auto-retries.
+
+## CI and Render deploy (Option A)
+
+### GitHub Actions — backend tests
+
+On every **push** or **pull request** to `main` that touches `backend/**`, GitHub runs:
+
+```text
+npm ci && npm test   # offline fixture suite in backend/test/
+```
+
+- See results: GitHub repo → **Actions** → workflow **Backend CI**
+- Green check = tests passed on GitHub (same offline suite as local `npm test`)
+- This does **not** deploy anything; it only validates code
+
+### Render — auto-deploy on push to `main`
+
+Render redeploys **independently** of the Actions job (unless you later switch to a deploy-hook workflow). A push to `main` can trigger a Render deploy even if tests fail — so watch both the Actions tab and Render Events.
+
+**Check if auto-deploy is enabled**
+
+1. Open [Render Dashboard](https://dashboard.render.com) → your **eco-health-lens** web service.
+2. **Settings** → **Build & Deploy**:
+   - **Auto-Deploy**: should be **Yes**
+   - **Branch**: should be **`main`**
+   - **Root Directory**: `backend` (if your service lives in that folder)
+   - **Build Command**: `npm install` (or `npm ci`)
+   - **Start Command**: `npm start` or `node server.js`
+3. **Settings** → confirm the repo is connected: `HarshVardhanBhura/eco-health-lens`.
+
+**Verify a push actually redeployed**
+
+1. Push a small change to `main` (or merge a PR).
+2. Render → **Events** (or **Deploys**): you should see **Deploy started** within ~1–2 minutes, linked to the commit SHA.
+3. GitHub → **Actions**: **Backend CI** should run for the same commit (if `backend/**` changed).
+4. When the deploy finishes, hit:
+
+   ```powershell
+   Invoke-RestMethod https://ecohealth-6axx.onrender.com/v1/health
+   ```
+
+**If Events does not show a new deploy after pushing `main`**
+
+- Auto-Deploy is off, or the wrong branch is configured.
+- The push only changed paths outside `backend/` (e.g. only `extension/**`) — Render may skip a rebuild when root directory is `backend`.
+- Repo disconnected from Render — reconnect under **Settings → Repository**.
+
+**Recommended habit**
+
+```text
+edit backend → npm test locally → commit → push main
+→ check Actions (tests) + Render Events (deploy)
+```
 
 ## Manual test matrix (Amazon India)
 
