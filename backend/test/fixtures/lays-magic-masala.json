@@ -1,0 +1,57 @@
+{
+  "name": "Lay's Potato Chips - India's Magic Masala 58g",
+  "asin": "B002YZHXH2",
+  "url": "https://www.amazon.in/dp/B002YZHXH2",
+  "barcode": "8901491101862",
+  "ocrSamples": [
+    {
+      "label": "clean marketing nutrition slide (Per 100g | %RDA)",
+      "text": "NUTRITIONAL INFORMATION\nSERVE SIZE 20g\nNutrients Per 100 g %RDA Per Serve\nEnergy 546 kcal 5%\nProtein 6.9 g\nCarbohydrate 54.9 g\nTotal Sugars 1.1 g\nAdded Sugars 0.7 g 0.3%\nTotal Fat 33.2 g 10%\nSaturated Fat 14.9 g 14%\nTrans Fat 0.1 g 1%\nSodium 663 mg 7%\n",
+      "expected": {
+        "energy_kcal": [546, 1],
+        "protein_g": [6.9, 0.2],
+        "carbs_g": [54.9, 0.5],
+        "sugar_g": [1.1, 0.15],
+        "added_sugar_g": [0.7, 0.15],
+        "fat_g": [33.2, 0.5],
+        "sodium_mg": [663, 5]
+      }
+    },
+    {
+      "label": "real pale-slide OCR: dropped decimals 694/5499/332/11",
+      "text": "NUTRITIONAL INFORMATIONAA SERVE SIZE 20g**\nNutrients Per100g %RDA Per Serve\nEnergy 546 keal 5%\nProtein 694g\nCarbohydrate 5499\nTotal Sugars 11g\nAdded Sugars 079 0.3%\nTotal Fat 332g 10%\nSaturated Fat 14.9 g 14%\nTrans Fat 01g 1%\nSodium 663 mg 7%\n",
+      "expected": {
+        "energy_kcal": [546, 1],
+        "protein_g": [6.9, 0.3],
+        "carbs_g": [55, 1],
+        "sugar_g": [1.1, 0.2],
+        "fat_g": [33.2, 0.5],
+        "sodium_mg": [663, 5]
+      }
+    },
+    {
+      "label": "alternate pack BOP values (544 kcal / 52.9g carbs)",
+      "text": "NUTRITION INFORMATION\nPer 100 g % RDA Per Serve\nEnergy 544 kcal 5%\nProtein 7.0 g\nCarbohydrate 52.9 g\nTotal Sugars 1.8 g\nAdded Sugars 1.0 g\nTotal Fat 33.8 g\nSaturated Fat 13.5 g\nTrans Fat 0.1 g\nSodium 875 mg\n",
+      "expected": {
+        "energy_kcal": [544, 1],
+        "protein_g": [7, 0.2],
+        "carbs_g": [52.9, 0.5],
+        "sugar_g": [1.8, 0.2],
+        "fat_g": [33.8, 0.5]
+      }
+    }
+  ],
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/713sNNZYajL._UX1500_.jpg"
+  },
+  "liveExpected": {
+    "barcode": "8901491101862",
+    "offMatch": false,
+    "nutrition": {
+      "energy_kcal": [546, 20],
+      "protein_g": { "min": 5, "max": 10 },
+      "carbs_g": { "min": 48, "max": 60 },
+      "fat_g": { "min": 28, "max": 38 }
+    }
+  }
+}

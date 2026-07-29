@@ -1,0 +1,36 @@
+{
+  "name": "ITC Bingo! Tedhe Medhe Masala Tadka 80g",
+  "asin": "B08C5GFQYF",
+  "url": "https://www.amazon.in/dp/B08C5GFQYF",
+  "barcode": "8901725111526",
+  "ocrSamples": [
+    {
+      "label": "magenta NUTRITION infographic (white text, dropped decimals 55/17/01/7384, (6) unit misreads)",
+      "text": "Creative Visualisation | Serving Suggestion a\nPER 100G (APPROX VALUES)\nENERGY (kcal) 546\nPROTEIN (6) 55\nCARBOHYDRATE (g) 51.3\nTOTAL SUGARS (6) 17\nADDED SUGARS (6) 1.2\nTOTAL FAT (g) 32.8\nSATURATED FAT (g) 15.5\nTRANS FAT* (g) 01\nCHOLESTEROL (MG) 0\nSODIUM (MG) 7384",
+      "expected": {
+        "energy_kcal": [546, 1],
+        "protein_g": [5.5, 0.1],
+        "carbs_g": [57.3, 1],
+        "sugar_g": [1.7, 0.1],
+        "added_sugar_g": [1.2, 0.1],
+        "fat_g": [32.8, 0.1],
+        "saturated_fat_g": [15.5, 0.1],
+        "trans_fat_g": [0.1, 0.05],
+        "sodium_mg": [738.4, 1]
+      }
+    }
+  ],
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/71gyTXSj1wL._SL1500_.jpg",
+    "barcode": "https://m.media-amazon.com/images/I/61xFV7EhptL._SL1500_.jpg"
+  },
+  "liveExpected": {
+    "barcode": "8901725111526",
+    "offMatch": false,
+    "nutrition": {
+      "energy_kcal": [546, 2],
+      "sugar_g": [1.7, 0.3],
+      "fat_g": [32.8, 1]
+    }
+  }
+}

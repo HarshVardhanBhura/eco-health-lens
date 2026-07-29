@@ -1,0 +1,32 @@
+{
+  "name": "Urban Platter Vital Wheat Gluten 500g",
+  "asin": "B0722XPDSK",
+  "url": "https://www.amazon.in/dp/B0722XPDSK",
+  "barcode": "701098222205",
+  "ocrSamples": [
+    {
+      "label": "clean Nutrition Facts per 100g (same formula as 1kg pack)",
+      "text": "Nutrition Facts\nServing size (10g) (Per 100g)\nEnergy (kcal) 370\nTotal Fat 0.3g\nSaturated Fat 0.3g\nTrans Fat 0g\nCholesterol 0mg\nSodium 30mg\nTotal Carbohydrate 14g\nDietary Fiber < 1g\nTotal Sugars 0g\nAdded Sugars 0g\nProtein 75g\n",
+      "expected": {
+        "energy_kcal": [370, 1],
+        "protein_g": [75, 0.5],
+        "carbs_g": [14, 0.5],
+        "fat_g": [0.3, 0.1],
+        "sugar_g": [0, 0.1]
+      }
+    },
+    {
+      "label": "OCR g→9 on protein (759) must stay concentrate-range 75g",
+      "text": "Nutrition Facts\nServing size (10g) (Per 100g)\nEnergy (kcal) 370\nTotal Fat 0.3g\nSaturated Fat 0.3g\nTrans Fat 0g\nSodium 30mg\nTotal Carbohydrate 14g\nTotal Sugars 0g\nAdded Sugars 0g\nProtein 759\n",
+      "expected": {
+        "energy_kcal": [370, 1],
+        "protein_g": [75, 1],
+        "carbs_g": [14, 0.5]
+      }
+    }
+  ],
+  "liveExpected": {
+    "barcode": "701098222205",
+    "offMatch": true
+  }
+}

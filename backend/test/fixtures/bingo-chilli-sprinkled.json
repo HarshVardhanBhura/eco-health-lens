@@ -1,0 +1,15 @@
+{
+  "name": "Bingo! Original Style Chilli Sprinkled 90g",
+  "asin": "B07VGMYM15",
+  "url": "https://www.amazon.in/dp/B07VGMYM15",
+  "barcode": "8901725007508",
+  "note": "Back-of-pack table is small/curved and does not OCR; the pack-photo barcode is also undecodable. This product must score via the dedicated EAN slide -> Open Food Facts (grade E, full macros). Fixture guards that path.",
+  "ocrSamples": [],
+  "liveImages": {
+    "barcode": "https://m.media-amazon.com/images/I/31d7ehhjNRL._SL1500_.jpg"
+  },
+  "liveExpected": {
+    "barcode": "8901725007508",
+    "offMatch": true
+  }
+}

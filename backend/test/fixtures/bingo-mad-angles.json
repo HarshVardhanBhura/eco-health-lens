@@ -1,0 +1,52 @@
+{
+  "name": "Bingo! Mad Angles Achaari Masti 163g",
+  "asin": "B07RQKHTCK",
+  "url": "https://www.amazon.in/dp/B07RQKHTCK",
+  "barcode": "8901725013691",
+  "ocrSamples": [
+    {
+      "label": "clean FSSAI 3-column label",
+      "text": "NUTRITION INFORMATION per 100g (Approx. values)\nPer 100 g % RDA per serve\nEnergy (kcal) 526 5\nProtein (g) 5.6 2\nCarbohydrate (g) 61.2 8\nTotal Sugars (g) 6.0 0\nAdded Sugars (g) 5.2 1\nTotal Fat (g) 29.5 10\nSaturated fat (g) 13.8 14\nTrans fat (g) 0.1 1\nSodium (mg) 758.8 6\n",
+      "expected": {
+        "energy_kcal": [526, 1],
+        "sugar_g": [6, 0.1],
+        "fat_g": [29.5, 0.5]
+      }
+    },
+    {
+      "label": "OCR misread: energy 583 + sat-fat bleed + RDA sugar",
+      "text": "NUTRITION INFORMATION per 100g\nEnergy (kcal) 583 526 5\nProtein (g) 5.6 2\nCarbohydrate (g) 61.2 8\nTotal Sugars (g) 7 6.0 0\nTotal Fat (g) 15.2 29.5 10\nSaturated fat (g) 13.8 14\nSodium (mg) 758.8 6\n",
+      "expected": {
+        "energy_kcal": [526, 1],
+        "sugar_g": [6, 0.2],
+        "fat_g": { "min": 20 }
+      }
+    },
+    {
+      "label": "real Tesseract output from 41ZPkDgL0NL star infographic",
+      "text": "per 100g (Approx. values)\nNutrition Information ~~ Per ParServe* \"RDA\n(Approx, Values) 0g Ng pesserve\nEnergy (kcal) 526 105 53\nProtein{g) 6 1 .\nCarbohydrate (9) 612 122 -\n- Total Sugars (g) 6.0 12 -\n- Added Sugars (g} 52 1.0 2.0\n4 Totalfat{g) 29.5 5.9 88\n- Trans fat {ether than naturally 0.1 0.02 1.0\ncasing traes fat) (9) }\n+ Saturated fat(g) 138 2.8 w?\nSodium (mg} 758.8 151.8 16\n",
+      "expected": {
+        "energy_kcal": [526, 1],
+        "carbs_g": [61.2, 0.5],
+        "sugar_g": [6, 0.2],
+        "added_sugar_g": [5.2, 0.2],
+        "fat_g": [29.5, 0.5],
+        "saturated_fat_g": [13.8, 0.5],
+        "sodium_mg": [758.8, 1]
+      }
+    }
+  ],
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/41ZPkDgL0NL._SL1500_.jpg",
+    "barcode": "https://m.media-amazon.com/images/I/31hkRYDVzNL._SL1500_.jpg"
+  },
+  "liveExpected": {
+    "barcode": "8901725013691",
+    "offMatch": true,
+    "nutrition": {
+      "energy_kcal": [526, 2],
+      "fat_g": [29.5, 1],
+      "sugar_g": [6, 0.5]
+    }
+  }
+}

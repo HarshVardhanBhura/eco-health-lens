@@ -1,0 +1,36 @@
+{
+  "name": "Maggi 2-Minute Masala Noodles (Mega Pack)",
+  "asin": "B07B4KQRZG",
+  "url": "https://www.amazon.in/dp/B07B4KQRZG",
+  "barcode": "8901058026429",
+  "ocrSamples": [
+    {
+      "label": "real Tesseract output from 81zi6LvmBdL nutrition slide (GDA 3-column, dropped decimals 82/11/013)",
+      "text": "= Nutrition Information _\nIf aserveis 70 g\nNutrition Information* Per 100g Per Serve %GDA* Per Serve\nEnergy (kcal) 384 269 13%\nProtein (g) 82 57 1%\nCarbohydrate (g) 59.6 M7 16%\n-Total Sugars (g) 1.8 13 1%\n-Added Sugars (g) 11 0.8 <\nTotal Fat (g) 12.5 8.8 13%\n-Saturated Fat (g) (not more than) 82 5.8 29%\nEH -Trans Fat (g) (not more than) 013 0.10 B\n>\n2 Sodium (mg) 1000.0 700.0 29%\n=\nHB %RDA\" Per Serve\ng Iron (mg) 6.90 4.83 16%\n#Guideline Daily Amounts of an average adult (2000 kcal). Pack contains 12 serves. 1 serve =70 g.\n",
+      "expected": {
+        "energy_kcal": [384, 1],
+        "protein_g": [8.2, 0.1],
+        "carbs_g": [59.6, 0.1],
+        "sugar_g": [1.8, 0.1],
+        "added_sugar_g": [1.1, 0.1],
+        "fat_g": [12.5, 0.1],
+        "saturated_fat_g": [8.2, 0.1],
+        "trans_fat_g": [0.1, 0.05],
+        "sodium_mg": [1000, 1]
+      }
+    }
+  ],
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/81zi6LvmBdL._SL1500_.jpg",
+    "barcode": "https://m.media-amazon.com/images/I/81PktFfY6uL._SL1500_.jpg"
+  },
+  "liveExpected": {
+    "barcode": "8901058026429",
+    "offMatch": false,
+    "nutrition": {
+      "energy_kcal": [384, 2],
+      "sugar_g": [1.8, 0.3],
+      "fat_g": [12.5, 0.5]
+    }
+  }
+}

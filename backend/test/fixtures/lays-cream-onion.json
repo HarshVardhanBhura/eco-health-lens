@@ -1,0 +1,23 @@
+{
+  "name": "Lay's American Style Cream & Onion",
+  "barcode": null,
+  "ocrSamples": [
+    {
+      "label": "clean FSSAI 3-column label (Per 100g | % RDA per serve)",
+      "text": "NUTRITION INFORMATION\nServe Size 20 g\nPer 100 g % RDA Per Serve\nEnergy (kcal) 537 5\nProtein (g) 6.7 2\nCarbohydrate (g) 53 8\nTotal Sugars (g) 3.4 0\nAdded Sugars (g) 2.1 1\nTotal Fat (g) 33.1 10\nSaturated Fat (g) 14.9 g OR 7.6 g 14 OR 7\nTrans Fat (g) 0.1 1\nSodium (mg) 643 6\n",
+      "expected": {
+        "energy_kcal": [537, 1],
+        "sugar_g": [3.4, 0.05],
+        "added_sugar_g": [2.1, 0.05]
+      }
+    },
+    {
+      "label": "% RDA bleed on sugar row (7 before 3.4)",
+      "text": "NUTRITION INFORMATION\nPer 100 g % RDA Per Serve\nEnergy (kcal) 539 5\nProtein (g) 6.7 2\nCarbohydrate (g) 53 8\nTotal Sugars (g) 7 3.4 0\nAdded Sugars (g) 2.1 1\nTotal Fat (g) 33.1 10\nSodium (mg) 643 6\n",
+      "expected": {
+        "energy_kcal": [538, 1.5],
+        "sugar_g": [3.4, 0.05]
+      }
+    }
+  ]
+}
