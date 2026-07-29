@@ -9,10 +9,45 @@ import {
   extractLabelRegionBuffers,
   preprocessLabelBuffer,
   preprocessLabelBufferSoft,
+  preprocessLabelBufferBoostedContrast,
+  preprocessLabelBufferInverted,
+  looksLightOnDark,
 } from './labelPreprocess.js';
 
 /** Stop extra OCR passes once a label parse is this strong. */
 const STRONG_LABEL_SCORE = 80;
+
+/** Thrown when an OCR pass would exceed the request's wall-clock budget. */
+export class OcrTimeoutError extends Error {}
+
+function overDeadline(deadline) {
+  return deadline != null && Date.now() >= deadline;
+}
+
+/**
+ * Run a single Tesseract recognition bounded by the remaining budget. If the
+ * pass would run past the deadline it rejects with OcrTimeoutError; the caller
+ * then stops OCR and the worker is terminated by the pipeline's finally block.
+ * @param {import('tesseract.js').Worker} worker
+ * @param {Buffer} buffer
+ * @param {number | null} [deadline]
+ */
+export async function recognizeRaced(worker, buffer, deadline = null) {
+  const remaining = deadline != null ? deadline - Date.now() : null;
+  if (remaining != null && remaining <= 0) throw new OcrTimeoutError('ocr-budget');
+  if (remaining == null) return worker.recognize(buffer);
+  let timer;
+  try {
+    return await Promise.race([
+      worker.recognize(buffer),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new OcrTimeoutError('ocr-pass-timeout')), remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Rebuild reading order from Tesseract line boxes (tables read top-to-bottom).
@@ -48,8 +83,88 @@ export function scoreLabelOcrText(text) {
   if (/nutrition/i.test(norm) && /per\s*100/i.test(norm)) score += 20;
   if (norm.length > 80) score += Math.min(15, Math.floor(norm.length / 120));
 
+  // Structured rows = macro name and a number on the SAME line. Sparse-text
+  // page-seg modes (psm 11) often split table columns onto separate lines;
+  // the number-run fallback parser then produces plausible-but-wrong values.
+  // Reward real row structure so a correct partial read beats scrambled text.
+  let structuredRows = 0;
+  for (const line of norm.split(/\n/)) {
+    if (
+      /energy|protein|carboh|sugar|total\s*fat|saturat|sodium/i.test(line) &&
+      /\d/.test(line)
+    ) {
+      structuredRows++;
+    }
+  }
+  score += Math.min(6, structuredRows) * 10;
+  // Many parsed fields but almost no structured rows means the values were
+  // guessed from a free-floating number run — actively untrustworthy. Kill it:
+  // wrong-but-plausible macros are worse than an honest partial read.
+  if (fields >= 4 && structuredRows < 3) score -= 150;
+
+  // Pale marketing slides often OCR nutrient names without the Per 100g
+  // digits — then number-soup invents carbs like 79g. Penalize when the carb
+  // column itself was never read (fat can still be inferred from energy).
+  if (
+    /nutrition/i.test(norm) &&
+    Number(nutrition?.energy_kcal) >= 500 &&
+    !/carb[^\n]{0,48}\d/i.test(norm)
+  ) {
+    score -= 120;
+  }
+  // Reward snack tables that kept energy + protein + carbs even if total-fat
+  // digits were faint (common on grey FSSAI marketing panels).
+  if (
+    Number(nutrition?.energy_kcal) >= 500 &&
+    Number(nutrition?.energy_kcal) <= 600 &&
+    Number(nutrition?.protein_g) >= 4 &&
+    Number(nutrition?.protein_g) <= 15 &&
+    Number(nutrition?.carbs_g) >= 45 &&
+    Number(nutrition?.carbs_g) <= 70 &&
+    /carb[^\n]{0,48}\d/i.test(norm)
+  ) {
+    score += 80;
+  }
+
+  // A cleanly-read energy row (plausible kcal value on the "Energy" line) is
+  // the strongest signal that this pass kept digits intact — losing the energy
+  // anchor is how "546" becomes "56" and the whole parse drifts.
+  const energyRowOk = norm.split(/\n/).some((line) => {
+    if (!/energy|kcal/i.test(line)) return false;
+    const m = line.match(/\d{3,4}(?:\.\d)?/);
+    if (!m) return false;
+    const v = parseFloat(m[0]);
+    return v >= 100 && v <= 900;
+  });
+  if (energyRowOk) score += 25;
+
   const confident = Boolean(nutrition && isConfidentLabelNutrition(nutrition, norm));
   if (confident) score += 40;
+
+  // "2g" OCR'd as "29" with sat 0.3 leaves sat << fat wrongly, OR after
+  // sanitize drops fat when sat > fat — penalize inconsistent macros.
+  if (nutrition?.fat_g != null && nutrition?.saturated_fat_g != null) {
+    const fat = Number(nutrition.fat_g);
+    const sat = Number(nutrition.saturated_fat_g);
+    if (sat > fat + 0.2) score -= 40;
+    if (
+      fat >= 18 &&
+      sat < fat * 0.2 &&
+      (nutrition.protein_g == null || Number(nutrition.protein_g) < 10) &&
+      Number(nutrition.carbs_g) < 25
+    ) {
+      // High fat + low sat + low carbs without high protein: classic g→9 fat
+      // misread of a protein-concentrate label.
+      score -= 60;
+    }
+  }
+  // Prefer parses that kept a concentrate-level protein when the OCR text has it.
+  if (/protein[^\n]{0,30}7[0-9]/i.test(norm) && Number(nutrition?.protein_g) >= 40) {
+    score += 35;
+  }
+  if (/protein[^\n]{0,30}7[0-9]/i.test(norm) && (nutrition?.protein_g == null || Number(nutrition.protein_g) < 20)) {
+    score -= 50;
+  }
 
   return { score, nutrition, confident, norm };
 }
@@ -59,16 +174,18 @@ export function scoreLabelOcrText(text) {
  * @param {Buffer} buffer
  * @param {string} url
  */
-async function recognizeOnce(worker, buffer, url, psm) {
+async function recognizeOnce(worker, buffer, url, psm, deadline = null) {
   try {
     if (psm) await worker.setParameters({ tessedit_pageseg_mode: psm });
-    const result = await worker.recognize(buffer);
+    const result = await recognizeRaced(worker, buffer, deadline);
     const data = result?.data;
     const fromLines = textFromTesseractLines(data);
     const flat = data?.text || '';
     const text = fromLines.trim().length >= flat.trim().length * 0.6 ? fromLines : flat;
-    return { text, data };
+    const alt = text === fromLines ? flat : '';
+    return { text, alt, data };
   } catch (e) {
+    if (e instanceof OcrTimeoutError) throw e;
     console.warn('[EcoHealth] OCR pass failed:', url.slice(0, 80), psm, e.message || e);
     return { text: '', data: null };
   } finally {
@@ -91,28 +208,96 @@ function bestScore(candidates) {
   return candidates.reduce((m, c) => Math.max(m, c.score), 0);
 }
 
-async function collectLabelOcrCandidates(worker, working, url, modes = ['6', '4']) {
+/**
+ * A candidate good enough to stop scanning further regions/preprocess passes:
+ * strong score alone is not enough — a partial 2-field read of a busy pack
+ * photo can out-score the (unread) table region. Require a full-ish table.
+ * @param {Array<{ score: number, fields?: number, confident?: boolean }>} candidates
+ */
+function haveCompleteRead(candidates) {
+  return candidates.some((c) => {
+    if (!(c.score >= STRONG_LABEL_SCORE && (c.fields || 0) >= 5 && c.confident)) return false;
+    const n = c.nutrition || {};
+    // High fat without high protein on a low-carb label is usually a g→9 /
+    // column-bleed false complete read of a protein-concentrate table.
+    if (
+      Number(n.fat_g) >= 18 &&
+      (n.protein_g == null || Number(n.protein_g) < 40) &&
+      (n.carbs_g == null || Number(n.carbs_g) < 30)
+    ) {
+      return false;
+    }
+    // Fried-snack band: need real carb + fat columns, not protein-bleed carbs
+    // (69 from "Protein 69g") with energy-inferred fat.
+    if (Number(n.energy_kcal) >= 500 && Number(n.energy_kcal) <= 600) {
+      const p = Number(n.protein_g);
+      const carbs = Number(n.carbs_g);
+      const fat = Number(n.fat_g);
+      if (!(p >= 4 && p <= 15 && carbs >= 40 && carbs <= 70 && fat >= 22 && fat <= 40)) {
+        return false;
+      }
+      const text = c.text || '';
+      // Carb column must be present; fat may be energy-inferred when faint.
+      if (!/carb[^\n]{0,48}\d/i.test(text)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/** Protein concentrates: high protein with low carbs/fat — not chip OCR "69g". */
+function isConcentrateShape(nutrition) {
+  if (!nutrition) return false;
+  const p = Number(nutrition.protein_g);
+  if (!(p >= 40)) return false;
+  const c = nutrition.carbs_g == null ? 0 : Number(nutrition.carbs_g);
+  const f = nutrition.fat_g == null ? 0 : Number(nutrition.fat_g);
+  return c < 30 && f < 15;
+}
+
+async function collectLabelOcrCandidates(worker, working, url, modes = ['6', '4'], deadline = null) {
   /** @type {Array<{ text: string, score: number, psm: string }>} */
   const candidates = [];
 
   for (const psm of modes) {
-    const { text } = await recognizeOnce(worker, working, url, psm);
-    if (!text?.trim()) continue;
-    const scored = scoreLabelOcrText(text);
-    candidates.push({ text: scored.norm || text, score: scored.score, psm });
+    if (overDeadline(deadline)) break;
+    const { text, alt } = await recognizeOnce(worker, working, url, psm, deadline);
+    // The bbox-rebuilt text and Tesseract's own flat text can parse very
+    // differently (row order vs column bleed) — score both, keep both.
+    for (const variant of [text, alt]) {
+      if (!variant?.trim()) continue;
+      const scored = scoreLabelOcrText(variant);
+      candidates.push({
+        text: scored.norm || variant,
+        score: scored.score,
+        psm,
+        fields: nutritionFieldCount(scored.nutrition),
+        hasEnergy: scored.nutrition?.energy_kcal != null,
+        confident: scored.confident,
+        nutrition: scored.nutrition,
+      });
+    }
   }
 
-  if (bestScore(candidates) < STRONG_LABEL_SCORE) {
+  if (!haveCompleteRead(candidates) && !overDeadline(deadline)) {
     try {
       await worker.setParameters({
         tessedit_pageseg_mode: '6',
         tessedit_char_whitelist:
           '0123456789.,%()+-/kcalgmgKCALGMGABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz &',
       });
-      const { text } = await recognizeOnce(worker, working, url, '6');
+      const { text } = await recognizeOnce(worker, working, url, '6', deadline);
       if (text?.trim()) {
         const scored = scoreLabelOcrText(text);
-        candidates.push({ text: scored.norm || text, score: scored.score + 5, psm: 'whitelist' });
+        candidates.push({
+          text: scored.norm || text,
+          score: scored.score + 5,
+          psm: 'whitelist',
+          fields: nutritionFieldCount(scored.nutrition),
+          hasEnergy: scored.nutrition?.energy_kcal != null,
+          confident: scored.confident,
+        });
       }
     } finally {
       await worker.setParameters({ tessedit_char_whitelist: '', tessedit_pageseg_mode: '6' }).catch(
@@ -123,65 +308,127 @@ async function collectLabelOcrCandidates(worker, working, url, modes = ['6', '4'
   return candidates;
 }
 
-async function collectFromBuffer(worker, buffer, url, modes = ['6', '4']) {
-  let candidates = await collectLabelOcrCandidates(worker, buffer, url, modes);
-  if (bestScore(candidates) < STRONG_LABEL_SCORE) {
-    const fallback = await collectLabelOcrCandidates(worker, buffer, url, ['11', '3']);
+async function collectFromBuffer(worker, buffer, url, modes = ['6', '4'], deadline = null) {
+  let candidates = await collectLabelOcrCandidates(worker, buffer, url, modes, deadline);
+  if (!haveCompleteRead(candidates) && !overDeadline(deadline)) {
+    const fallback = await collectLabelOcrCandidates(worker, buffer, url, ['11', '3'], deadline);
     candidates = [...candidates, ...fallback];
   }
   return candidates;
 }
 
-export async function recognizeLabelImage(worker, buffer, url) {
+export async function recognizeLabelImage(worker, buffer, url, deadline = null) {
   /** @type {Array<{ text: string, score: number, psm: string }>} */
   let candidates = [];
 
   let regions;
-  if (url.includes('#label-crop')) {
+  if (url.includes('#label-crop') || url.includes('#back-crop')) {
     regions = [buffer];
   } else {
     try {
-      regions = await extractLabelRegionBuffers(buffer);
+      regions = await extractLabelRegionBuffers(buffer, { url });
     } catch {
       regions = [buffer];
     }
   }
 
-  for (let i = 0; i < regions.length; i++) {
-    const regionUrl = `${url}#r${i}`;
-    candidates.push(...(await collectFromBuffer(worker, regions[i], regionUrl)));
-    if (bestScore(candidates) >= STRONG_LABEL_SCORE) break;
-  }
-
-  if (bestScore(candidates) < STRONG_LABEL_SCORE) {
+  // A mid-pass budget timeout must NOT discard the candidates gathered so far.
+  // Catch it and fall through to return the best parse we already have, so the
+  // caller commits a partial read instead of treating the image as unreadable.
     try {
+    // Pale grey-on-white marketing nutrition panels (Lay's etc.): try a contrast
+    // boost on the full frame FIRST. Soft multi-region passes often burn the
+    // budget and return a sparse name-only table that out-ranks later contrast.
+    if (!overDeadline(deadline)) {
+      const boosted = await preprocessLabelBufferBoostedContrast(regions[0]);
+      candidates.push(
+        ...(await collectFromBuffer(worker, boosted, `${url}#contrast-early`, ['4', '6'], deadline))
+      );
+    }
+
+    for (let i = 0; i < regions.length; i++) {
+      if (overDeadline(deadline)) break;
+      if (haveCompleteRead(candidates)) break;
+      const regionUrl = `${url}#r${i}`;
+      candidates.push(...(await collectFromBuffer(worker, regions[i], regionUrl, ['6', '4'], deadline)));
+      if (haveCompleteRead(candidates)) break;
+    }
+
+    if (!haveCompleteRead(candidates) && !overDeadline(deadline)) {
       for (let i = 0; i < regions.length; i++) {
-        const soft = url.includes('#label-crop')
-          ? await preprocessLabelBufferSoft(regions[i])
-          : regions[i];
+        if (overDeadline(deadline)) break;
+        // Preprocess every label-OCR region (not just manual #label-crop ones):
+        // grayscale + normalize + threshold + upscale is what makes a glossy,
+        // coloured or curved back-of-pack table legible to Tesseract. Escalated
+        // auto-path images now get this treatment too.
+        const soft = await preprocessLabelBufferSoft(regions[i]);
         const prepped =
-          url.includes('#label-crop') && bestScore(candidates) < 45
-            ? await preprocessLabelBuffer(soft)
-            : soft;
+          bestScore(candidates) < 45 ? await preprocessLabelBuffer(soft) : soft;
         const regionUrl = `${url}#prep${i}`;
-        candidates.push(...(await collectFromBuffer(worker, prepped, regionUrl)));
-        if (bestScore(candidates) >= STRONG_LABEL_SCORE) break;
+        candidates.push(...(await collectFromBuffer(worker, prepped, regionUrl, ['6', '4'], deadline)));
+        if (haveCompleteRead(candidates)) break;
       }
-    } catch (e) {
-      console.warn('[EcoHealth] label preprocess skip:', url.slice(0, 80), e.message || e);
+    }
+
+    // Second contrast pass on the right-half region if the early full-frame
+    // boost still missed carb/fat digit columns.
+    if (!haveCompleteRead(candidates) && !overDeadline(deadline) && regions[1]) {
+      const boosted = await preprocessLabelBufferBoostedContrast(regions[1]);
+      candidates.push(
+        ...(await collectFromBuffer(worker, boosted, `${url}#contrast-right`, ['4', '6'], deadline))
+      );
+    }
+
+    // Brand infographic slides (white/yellow table text on a saturated dark
+    // background) defeat the normal passes — Tesseract needs dark-on-light.
+    if (
+      !haveCompleteRead(candidates) &&
+      !overDeadline(deadline) &&
+      (await looksLightOnDark(regions[0]))
+    ) {
+      const inverted = await preprocessLabelBufferInverted(regions[0]);
+      candidates.push(
+        ...(await collectFromBuffer(worker, inverted, `${url}#inv`, ['6', '4'], deadline))
+      );
+    }
+  } catch (e) {
+    if (!(e instanceof OcrTimeoutError)) {
+      console.warn('[EcoHealth] label OCR error:', url.slice(0, 80), e.message || e);
     }
   }
 
   if (!candidates.length) return '';
 
-  candidates.sort((a, b) => b.score - a.score);
+  // Among plausible candidates (structure-penalised junk falls below the
+  // floor), prefer the fullest table; score settles ties. If nothing clears
+  // the floor, fall back to raw score so a partial read still surfaces.
+  const plausible = candidates.filter((c) => c.score >= 40);
+  if (plausible.length) {
+    // Energy anchor first (a table without kcal can't be scored), then fields
+    // (fullest table), then score. The `confident` flag is NOT used: OCR
+    // misreads can make a wrong parse look "confident" while the correct one
+    // narrowly misses the heuristic.
+    plausible.sort(
+      (a, b) =>
+        Number(b.hasEnergy || 0) - Number(a.hasEnergy || 0) ||
+        // Prefer real protein-concentrate reads (high protein + low carbs/fat)
+        // over snack OCR that glued "6.9" into "69" and looked "high protein".
+        Number(isConcentrateShape(b.nutrition)) - Number(isConcentrateShape(a.nutrition)) ||
+        (b.fields || 0) - (a.fields || 0) ||
+        b.score - a.score
+    );
+    candidates = plausible;
+  } else {
+    candidates.sort((a, b) => b.score - a.score);
+  }
   const best = candidates[0];
   if (best.score >= 30) {
     console.info(
       '[EcoHealth] label OCR best:',
       url.slice(-40),
       `psm=${best.psm}`,
-      `score=${best.score}`
+      `score=${best.score}`,
+      `fields=${best.fields || 0}`
     );
   }
   return best.text;

@@ -3,134 +3,157 @@
     {
       "id": "organic_cotton",
       "name": "Organic cotton",
-      "aliases": ["organic cotton", "organic cotton fabric"],
-      "impact": 14,
+      "aliases": [
+        "organic cotton",
+        "organic cotton fabric",
+        "organic egyptian cotton",
+        "organic 100% cotton",
+        "organic 100% egyptian cotton"
+      ],
+      "impact": 50,
       "reason": "Renewable natural fiber with lower pesticide use than conventional cotton"
     },
     {
       "id": "cotton",
       "name": "Cotton",
       "aliases": ["cotton", "100% cotton", "pure cotton"],
-      "impact": 6,
+      "impact": 28,
       "reason": "Natural biodegradable fiber; conventional cotton is water-intensive"
     },
     {
       "id": "linen",
       "name": "Linen",
       "aliases": ["linen", "flax"],
-      "impact": 10,
+      "impact": 40,
       "reason": "Natural fiber, typically lower water use than cotton"
     },
     {
       "id": "hemp",
       "name": "Hemp",
       "aliases": ["hemp", "hemp fabric"],
-      "impact": 12,
+      "impact": 48,
       "reason": "Fast-growing natural fiber with low pesticide needs"
     },
     {
       "id": "wool",
       "name": "Wool",
       "aliases": ["wool", "merino wool", "lambswool"],
-      "impact": 4,
+      "impact": 14,
       "reason": "Natural animal fiber; impacts depend on farming practices"
     },
     {
       "id": "silk",
       "name": "Silk",
       "aliases": ["silk"],
-      "impact": 2,
+      "impact": 12,
       "reason": "Natural protein fiber; energy use in processing varies"
     },
     {
       "id": "bamboo",
       "name": "Bamboo",
       "aliases": ["bamboo", "bamboo fiber", "bamboo rayon"],
-      "impact": 3,
+      "impact": 10,
       "reason": "Often rayon from bamboo; processing chemicals may apply"
     },
     {
       "id": "recycled_polyester",
       "name": "Recycled polyester",
       "aliases": ["recycled polyester", "rpet", "recycled pet"],
-      "impact": 5,
+      "impact": 18,
       "reason": "Synthetic but diverts plastic from landfill"
     },
     {
       "id": "polyester",
       "name": "Polyester",
       "aliases": ["polyester", "poly fabric", "polyamide blend"],
-      "impact": -10,
+      "impact": -28,
       "reason": "Petroleum-based synthetic; microplastic shedding when washed"
     },
     {
       "id": "nylon",
       "name": "Nylon",
       "aliases": ["nylon", "polyamide"],
-      "impact": -10,
+      "impact": -28,
       "reason": "Synthetic polymer; energy-intensive production"
     },
     {
       "id": "acrylic",
       "name": "Acrylic",
       "aliases": ["acrylic"],
-      "impact": -12,
+      "impact": -32,
       "reason": "Synthetic fiber; sheds microplastics"
     },
     {
       "id": "spandex",
       "name": "Spandex / elastane",
       "aliases": ["spandex", "elastane", "lycra"],
-      "impact": -6,
+      "impact": -20,
       "reason": "Synthetic stretch fiber, usually blended"
     },
     {
       "id": "pu_leather",
       "name": "PU / faux leather",
       "aliases": ["pu leather", "faux leather", "vegan leather", "synthetic leather"],
-      "impact": -8,
+      "impact": -25,
       "reason": "Plastic-based, but avoids animal hide — no animals harmed, unlike real leather"
     },
     {
       "id": "leather",
       "name": "Leather",
       "aliases": ["genuine leather", "real leather", "leather upper"],
-      "impact": -6,
+      "impact": -22,
       "reason": "Made from animal hide (animals are slaughtered); plus tanning chemicals and livestock methane"
     },
     {
       "id": "pvc",
       "name": "PVC / vinyl",
       "aliases": ["pvc", "vinyl", "polyvinyl"],
-      "impact": -18,
+      "impact": -48,
       "reason": "Plastic with harmful additives; hard to recycle"
+    },
+    {
+      "id": "plastic",
+      "name": "Plastic",
+      "aliases": [
+        "plastic",
+        "polypropylene",
+        "polyethylene",
+        "hdpe",
+        "ldpe",
+        "abs plastic",
+        "plastic body",
+        "plastic pedal",
+        "virgin plastic"
+      ],
+      "impact": -20,
+      "reason": "Petroleum-based plastic; durable but slow to break down and often poorly recycled"
     },
     {
       "id": "rubber",
       "name": "Rubber",
       "aliases": ["rubber", "natural rubber"],
-      "impact": -2,
+      "impact": -3,
       "reason": "Durable; natural rubber is better than synthetic"
     },
     {
       "id": "stainless_steel",
       "name": "Stainless steel",
       "aliases": ["stainless steel", "steel body"],
-      "impact": 4,
+      "impact": 25,
       "reason": "Durable and recyclable metal"
     },
     {
       "id": "aluminium",
       "name": "Aluminium",
       "aliases": ["aluminium", "aluminum"],
-      "impact": 2,
+      "impact": 15,
       "reason": "Recyclable metal; smelting is energy-intensive"
     },
     {
       "id": "glass",
       "name": "Glass",
       "aliases": ["glass", "borosilicate"],
-      "impact": 6,
+      "impact": 30,
       "reason": "Inert and recyclable"
     },
     {
@@ -144,7 +167,7 @@
       "id": "wood",
       "name": "Wood",
       "aliases": ["wood", "bamboo wood", "solid wood", "teak", "sheesham"],
-      "impact": 5,
+      "impact": 38,
       "reason": "Renewable if responsibly sourced (FSC helps)"
     }
   ]

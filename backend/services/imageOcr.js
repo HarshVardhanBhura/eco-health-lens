@@ -16,15 +16,22 @@ import {
   dedupeNutritionBlocks,
   parseVariantBlocks,
 } from '../scoring/variantParse.js';
-import { recognizeLabelImage, scoreLabelOcrText } from './labelOcr.js';
+import {
+  recognizeLabelImage,
+  scoreLabelOcrText,
+  recognizeRaced,
+  OcrTimeoutError,
+} from './labelOcr.js';
+import { looksLightOnDark } from './labelPreprocess.js';
 
 const NUTRITION_ALT_RE =
   /nutrition|ingredient|label|facts|back\s*of|pack|barcode|composition|allergen|per\s*100/i;
 
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 4;
+const MAX_AUTO_NUTRITION_IMAGES = 4;
 
-/** Render free tier HTTP requests time out around 30s — stay under this budget. */
-const DEFAULT_OCR_BUDGET_MS = 28_000;
+/** Render free tier HTTP requests time out around 30s — stay well under this budget. */
+const DEFAULT_OCR_BUDGET_MS = 22_000;
 
 function overOcrBudget(deadline) {
   return deadline != null && Date.now() >= deadline;
@@ -48,23 +55,23 @@ function upgradeAmazonImageUrl(url) {
   if (!url) return url;
 
   const id = amazonImageIdFromUrl(url);
+  // Prefer _UX1500_: for many pack/label slides Amazon caps _SL1500_ at 500×500
+  // while _UX1500_ returns the real 1500×1500 bitmap.
   if (id && /_SX\d+|_SY\d+|_CR,0,0,\d+/i.test(url)) {
     const host = url.match(/^https?:\/\/[^/]+/)?.[0] || 'https://m.media-amazon.com';
-    return `${host}/images/I/${id}._SL1500_.jpg`;
+    return `${host}/images/I/${id}._UX1500_.jpg`;
   }
 
   let u = url
-    .replace(/\._AC_[A-Z0-9_]+_\./, '._AC_SL1500_.')
-    .replace(/\._SX\d+_\./, '._SL1500_.')
-    .replace(/\._SY\d+_\./, '._SL1500_.');
-  if (/_SL\d+_/i.test(u) && !/_SL1[0-9]{3}/i.test(u)) {
-    u = u.replace(/\._SL\d+_\./, '._SL1500_.');
-  }
+    .replace(/\._AC_[A-Z0-9_]+_\./, '._AC_UX1500_.')
+    .replace(/\._SX\d+_\./, '._UX1500_.')
+    .replace(/\._SY\d+_\./, '._UX1500_.')
+    .replace(/\._SL\d+_\./, '._UX1500_.');
   if (/\.webp(\?|$)/i.test(u)) u = u.replace(/\.webp(\?.*)?$/i, '.jpg$1');
 
-  if (id && !/_SL1[0-9]{3}/i.test(u)) {
+  if (id && !/_UX1[0-9]{3}/i.test(u)) {
     const host = u.match(/^https?:\/\/[^/]+/)?.[0] || 'https://m.media-amazon.com';
-    return `${host}/images/I/${id}._SL1500_.jpg`;
+    return `${host}/images/I/${id}._UX1500_.jpg`;
   }
 
   return u;
@@ -108,11 +115,12 @@ function looksLikeHtml(buf) {
  * @param {Buffer} buffer
  * @param {string} url
  */
-async function recognizeBufferSafe(worker, buffer, url) {
+async function recognizeBufferSafe(worker, buffer, url, deadline = null) {
   try {
-    const result = await worker.recognize(buffer);
+    const result = await recognizeRaced(worker, buffer, deadline);
     return result?.data?.text || '';
   } catch (e) {
+    if (e instanceof OcrTimeoutError) throw e;
     console.warn('[EcoHealth] OCR skip (unreadable image):', url.slice(0, 100), e.message || e);
     return '';
   }
@@ -131,18 +139,28 @@ async function recognizeBufferSafe(worker, buffer, url) {
  */
 async function recognizeWithFallback(worker, buffer, url, options = {}) {
   const labelImage = Boolean(options.labelImage);
+  const deadline = options.deadline ?? null;
   if (labelImage) {
-    return recognizeLabelImage(worker, buffer, url);
+    return recognizeLabelImage(worker, buffer, url, deadline);
   }
 
-  let text = await recognizeBufferSafe(worker, buffer, url);
-  if (text.trim().length >= 80) return text;
+  let text = await recognizeBufferSafe(worker, buffer, url, deadline);
+  // Gate on parse quality, not raw length: a glossy marketing pack easily yields
+  // 80+ chars of non-table text, which used to short-circuit the better PSM passes
+  // (and any escalation to the label pipeline) on the very image we care about.
+  let best = scoreLabelOcrText(text).score;
+  if (best >= 50) return text;
 
   for (const mode of ['3', '4']) {
+    if (overOcrBudget(deadline)) break;
     try {
       await worker.setParameters({ tessedit_pageseg_mode: mode });
-      const alt = await recognizeBufferSafe(worker, buffer, url);
-      if (alt.trim().length > text.trim().length) text = alt;
+      const alt = await recognizeBufferSafe(worker, buffer, url, deadline);
+      const altScore = scoreLabelOcrText(alt).score;
+      if (altScore > best) {
+        text = alt;
+        best = altScore;
+      }
     } finally {
       await worker.setParameters({ tessedit_pageseg_mode: '6' });
     }
@@ -171,12 +189,35 @@ function ocrBufferKey(buf) {
   if (url.includes('#label-crop')) {
     return `${amazonImageIdFromUrl(url) || url}:crop`;
   }
+  if (url.includes('#back-crop')) {
+    return `${amazonImageIdFromUrl(url) || url}:back-crop`;
+  }
   return amazonImageIdFromUrl(url) || url;
+}
+
+/** Portrait/square gallery slides (dedicated nutrition tables) must not lose to side-crops. */
+function bufferSortPriority(buf) {
+  const url = buf?.url || '';
+  const w = buf?.clarity?.width || 0;
+  const h = buf?.clarity?.height || 0;
+  const isCrop = url.includes('#label-crop');
+  const isBackCrop = url.includes('#back-crop');
+  const wide = w > 0 && h > 0 && w / h >= 1.25;
+  let score = 0;
+  const roleRank = { nutrition_table: 30, back_of_pack: 20, barcode: 10 };
+  score += roleRank[buf?.imageRole] || 0;
+  if (isBackCrop) score += 15;
+  if (isCrop) score += wide ? 2 : -3;
+  else if (wide) score += 1;
+  if (h > w * 1.05) score += 2;
+  return score;
 }
 
 function pickBestBarcode(barcodesFound) {
   const list = [...barcodesFound];
   if (!list.length) return null;
+  const india = list.filter((b) => b.length === 13 && b.startsWith('890'));
+  if (india.length) return india[0];
   const ean13 = list.filter((b) => b.length === 13);
   return ean13[0] || list.sort((a, b) => b.length - a.length)[0];
 }
@@ -347,38 +388,38 @@ export async function extractFromProductImages(images, options = {}) {
       (b) => amazonImageIdFromUrl(b.url || '') === selectedImageId
     );
     if (filtered.length) imageBuffers = filtered;
-    const cropOnly = imageBuffers.filter((b) => b.url?.includes('#label-crop'));
-    if (cropOnly.length) imageBuffers = cropOnly;
   }
 
   imageBuffers = [...imageBuffers].sort(
-    (a, b) =>
-      (b.url?.includes('#label-crop') ? 2 : 0) -
-      (a.url?.includes('#label-crop') ? 2 : 0)
+    (a, b) => bufferSortPriority(b) - bufferSortPriority(a)
   );
 
   if (options.autoNutritionOcr && imageBuffers.length && !ocrSelectedOnly) {
-    const dual = imageBuffers.filter((b) => b.nutritionImage && b.barcodeImage);
-    const nutritionOnly = imageBuffers.filter((b) => b.nutritionImage && !b.barcodeImage);
-    const barcodeOnly = imageBuffers.filter((b) => b.barcodeImage && !b.nutritionImage);
+    // Barcode-role buffers don't consume Tesseract slots (they're decoded by
+    // zxing in the analyze route, and skipped by the OCR loop below).
+    const cap = MAX_AUTO_NUTRITION_IMAGES;
     const seen = new Set();
     /** @type {typeof imageBuffers} */
     const merged = [];
-    const addBuffers = (list, max) => {
-      for (const b of list) {
-        if (merged.length >= MAX_IMAGES) return;
-        const id = ocrBufferKey(b);
-        if (id && seen.has(id)) continue;
-        if (id) seen.add(id);
-        merged.push(b);
-        if (merged.length >= max) return;
-      }
+    const countOcr = () => merged.filter((b) => b.imageRole !== 'barcode').length;
+    const pushBuf = (b) => {
+      if (!b) return;
+      if (b.imageRole !== 'barcode' && countOcr() >= cap) return;
+      const id = ocrBufferKey(b);
+      if (id && seen.has(id)) return;
+      if (id) seen.add(id);
+      merged.push(b);
     };
-    addBuffers(dual, 2);
-    addBuffers(nutritionOnly, 3);
-    addBuffers(barcodeOnly, 2);
+    // Always keep the user-selected gallery thumb (e.g. nutrition table slide).
+    if (selectedImageId) {
+      const selectedBuf = imageBuffers.find(
+        (b) => amazonImageIdFromUrl(b.url || '') === selectedImageId
+      );
+      pushBuf(selectedBuf);
+    }
+    for (const b of imageBuffers) pushBuf(b);
     if (merged.length) imageBuffers = merged;
-    else imageBuffers = imageBuffers.slice(0, MAX_IMAGES);
+    else imageBuffers = imageBuffers.slice(0, cap);
   } else {
     imageBuffers = [...imageBuffers].sort(
       (a, b) => (b.nutritionImage ? 1 : 0) - (a.nutritionImage ? 1 : 0)
@@ -436,17 +477,113 @@ export async function extractFromProductImages(images, options = {}) {
     let ocrAttempts = 0;
     let ocrSuccess = 0;
     let ocrBudgetExceeded = false;
+
+    // P0/P4: a candidate without a label flag still gets a cheap full-image OCR;
+    // if that text looks like a nutrition table (but isn't yet confident), escalate
+    // *this* image through the crop+preprocess label pipeline. Escalations are
+    // capped so the extra heavy passes never blow the request's OCR budget.
+    let labelEscalations = 0;
+    const MAX_LABEL_ESCALATIONS = 3;
+    // Per-image OCR ceiling: bounds each image so a single heavy composite can't
+    // eat the whole request budget and starve the cleaner images behind it.
+    // Coloured infographic slides need the full multi-region preprocess+whitelist
+    // escalation, whose winning pass lands ~17s in, so the ceiling must cover that.
+    // The cheap keyword gate keeps this heavy path from running on non-label images,
+    // so at most one image per request actually spends it.
+    const PER_IMAGE_OCR_MS = 20_000;
+    // The cheap keyword-gate pass must show at least one
+    // of these before we spend the expensive crop+preprocess escalation. Busy
+    // lifestyle/food shots mis-triaged as nutrition slides produce none, so they
+    // are discarded cheaply instead of eating the OCR budget.
+    const NUTRITION_TEXT_HINT =
+      /nutrition|energy|kcal|protein|carbohydrate|per\s*100|per\s*serve|%\s*(?:rda|gda)|saturated|sodium|sugars?/i;
+    // Cap the cheap keyword-gate pass so it can't itself eat the per-image
+    // budget (a busy composite's single flat pass is ~1.5s; multi-psm fallback
+    // was burning 5s+ on images we end up discarding anyway).
+    const GATE_PASS_MS = 4_000;
+    // White marketing nutrition panels need contrast + multi-region OCR (~25–35s).
+    const PER_IMAGE_OCR_MS_LABEL = 35_000;
+    const ocrWithEscalation = async (buffer, url, labelImage, deadline, imageRole, opts = {}) => {
+      // Start with ONE cheap flat pass — it both reads clean infographic slides
+      // outright and tells us (via keywords) whether escalation is worthwhile.
+      const gateDeadline = Math.min(deadline, Date.now() + GATE_PASS_MS);
+      const flat = await recognizeBufferSafe(worker, buffer, url, gateDeadline).catch((e) => {
+        if (e instanceof OcrTimeoutError) return '';
+        throw e;
+      });
+      const sc = scoreLabelOcrText(flat);
+      // A "confident" flat parse that lacks fat/protein is usually column-bleed
+      // (e.g. 583 kcal with no fat). Always escalate labeled nutrition slides so
+      // the invert/whitelist pass can recover the full table.
+      const flatComplete =
+        sc.confident &&
+        sc.nutrition?.fat_g != null &&
+        nutritionFieldCount(sc.nutrition) >= 5;
+      if (flatComplete) return { text: flat, nutritionImage: true };
+
+      const hasSignal = NUTRITION_TEXT_HINT.test(flat) || sc.score >= 30;
+      let lightOnDark = Boolean(opts.preferInvert);
+      if (!hasSignal && !lightOnDark && labelImage && !overOcrBudget(deadline)) {
+        try {
+          lightOnDark = await looksLightOnDark(buffer);
+        } catch {
+          lightOnDark = false;
+        }
+      }
+      const worthEscalate =
+        hasSignal ||
+        lightOnDark ||
+        imageRole === 'back_of_pack' ||
+        imageRole === 'nutrition_table';
+      const canEscalate =
+        (labelImage ||
+          imageRole === 'back_of_pack' ||
+          imageRole === 'nutrition_table' ||
+          hasSignal) &&
+        labelEscalations < MAX_LABEL_ESCALATIONS &&
+        !overOcrBudget(deadline);
+      if (!worthEscalate || !canEscalate) {
+        return { text: flat, nutritionImage: labelImage };
+      }
+      labelEscalations += 1;
+      console.info('[EcoHealth] escalating image to label OCR:', url.slice(-40), `flatScore=${sc.score}`, lightOnDark ? 'lightOnDark' : '');
+      const labelText = await recognizeLabelImage(worker, buffer, url, deadline);
+      const labelScore = scoreLabelOcrText(labelText);
+      return labelScore.score >= sc.score
+        ? { text: labelText, nutritionImage: true }
+        : { text: flat, nutritionImage: labelImage };
+    };
     const bufferedUrls = new Set(
       imageBuffers.map((b) => b.url).filter(Boolean)
     );
 
-    for (const bufImg of imageBuffers) {
+    // Process highest-triage / invert-preferring buffers first so the real
+    // coloured label slide gets escalation budget before lifestyle shots.
+    const orderedBuffers = [...imageBuffers].sort((a, b) => {
+      const invertRank = (x) => (x.preferInvert ? 0 : 1);
+      const roleRank = (r) =>
+        r === 'nutrition_table' ? 0 : r === 'back_of_pack' ? 1 : 2;
+      // Full frames before #crop/#back-crop — crops often miss macros and used
+      // to burn the per-image budget before the readable full BOP ran.
+      const cropRank = (x) => (/#(?:label|back)-crop/i.test(x.url || '') ? 1 : 0);
+      return (
+        invertRank(a) - invertRank(b) ||
+        roleRank(a.imageRole) - roleRank(b.imageRole) ||
+        cropRank(a) - cropRank(b) ||
+        (b.triageScore || 0) - (a.triageScore || 0)
+      );
+    });
+
+    for (const bufImg of orderedBuffers) {
       if (overOcrBudget(deadline)) {
         ocrBudgetExceeded = true;
         console.warn('[EcoHealth] OCR budget reached — returning best result so far');
         break;
       }
       if (!bufImg?.base64) continue;
+      // Barcode slides carry no nutrition text — zxing decodes them in the
+      // analyze route; spending a Tesseract pass here would only add latency.
+      if (bufImg.imageRole === 'barcode') continue;
       let buffer;
       try {
         buffer = Buffer.from(bufImg.base64, 'base64');
@@ -456,14 +593,41 @@ export async function extractFromProductImages(images, options = {}) {
       const contentType = bufImg.mimeType || 'image/jpeg';
       if (!isSupportedOcrImage(buffer, contentType)) continue;
 
-      const labelImage = Boolean(bufImg.nutritionImage || bufImg.barcodeImage);
+      const labelImage =
+        Boolean(bufImg.nutritionImage || bufImg.barcodeImage) ||
+        bufImg.imageRole === 'back_of_pack';
       ocrAttempts += 1;
-      const rawText = await recognizeWithFallback(
-        worker,
-        buffer,
-        bufImg.url || 'extension-buffer',
-        { labelImage }
-      );
+      let rawText;
+      let nutritionImage = labelImage;
+      const perImageMs =
+        bufImg.imageRole === 'nutrition_table' || bufImg.imageRole === 'back_of_pack'
+          ? PER_IMAGE_OCR_MS_LABEL
+          : PER_IMAGE_OCR_MS;
+      const imgDeadline = Math.min(deadline, Date.now() + perImageMs);
+      try {
+        const r = await ocrWithEscalation(
+          buffer,
+          bufImg.url || 'extension-buffer',
+          labelImage,
+          imgDeadline,
+          bufImg.imageRole,
+          { preferInvert: Boolean(bufImg.preferInvert) }
+        );
+        rawText = r.text;
+        nutritionImage = r.nutritionImage;
+      } catch (e) {
+        if (e instanceof OcrTimeoutError) {
+          // Global budget gone → stop. Otherwise it was just this image's slice —
+          // move on to the next (cleaner) image instead of aborting everything.
+          if (overOcrBudget(deadline)) {
+            ocrBudgetExceeded = true;
+            console.warn('[EcoHealth] OCR budget exhausted — returning best result so far');
+            break;
+          }
+          continue;
+        }
+        throw e;
+      }
       if (!rawText?.trim()) continue;
 
       ocrSuccess += 1;
@@ -471,7 +635,7 @@ export async function extractFromProductImages(images, options = {}) {
         state,
         normalizeOcrText(rawText),
         amazonImageIdFromUrl(bufImg.url || ''),
-        { nutritionImage: labelImage }
+        { nutritionImage }
       );
       const strongLabel = state.perImageNutrition.find(
         (p) => p.confident && p.nutrition?.energy_kcal > 0
@@ -481,6 +645,18 @@ export async function extractFromProductImages(images, options = {}) {
         break;
       }
     }
+
+    // Pre-fetch remote images in parallel (network is the slow part) so OCR,
+    // which must run sequentially on the single worker, isn't gated on fetches.
+    const toFetch = ranked.filter((img) => !(img.url && bufferedUrls.has(img.url)));
+    /** @type {Map<string, { buffer: Buffer, contentType: string }>} */
+    const fetchedMap = new Map();
+    await Promise.all(
+      toFetch.slice(0, MAX_IMAGES).map(async (img) => {
+        const f = await fetchImageBuffer(img.url);
+        if (f) fetchedMap.set(img.url, f);
+      })
+    );
 
     for (const img of ranked) {
       if (overOcrBudget(deadline)) {
@@ -492,7 +668,7 @@ export async function extractFromProductImages(images, options = {}) {
       const altText = (img.alt || '').trim();
       if (altText.length > 20) state.combinedText += '\n' + altText;
 
-      const fetched = await fetchImageBuffer(img.url);
+      const fetched = fetchedMap.get(img.url);
       if (!fetched) continue;
 
       const { buffer, contentType } = fetched;
@@ -507,12 +683,29 @@ export async function extractFromProductImages(images, options = {}) {
 
       const labelImage = isLikelyNutritionImage(img);
       ocrAttempts += 1;
-      const rawText = await recognizeWithFallback(worker, buffer, img.url, { labelImage });
+      let rawText;
+      let nutritionImage = labelImage;
+      const imgDeadline = Math.min(deadline, Date.now() + PER_IMAGE_OCR_MS);
+      try {
+        const r = await ocrWithEscalation(buffer, img.url, labelImage, imgDeadline);
+        rawText = r.text;
+        nutritionImage = r.nutritionImage;
+      } catch (e) {
+        if (e instanceof OcrTimeoutError) {
+          if (overOcrBudget(deadline)) {
+            ocrBudgetExceeded = true;
+            console.warn('[EcoHealth] OCR budget exhausted — returning best result so far');
+            break;
+          }
+          continue;
+        }
+        throw e;
+      }
       if (!rawText?.trim()) continue;
 
       ocrSuccess += 1;
       applyOcrText(state, normalizeOcrText(rawText), amazonImageIdFromUrl(img.url), {
-        nutritionImage: labelImage,
+        nutritionImage,
       });
 
       if (dedupeNutritionBlocks(state.perImageBlocks).length >= 3) break;
@@ -558,6 +751,19 @@ export async function extractFromProductImages(images, options = {}) {
         combinedText;
       bestNutrition = refineEnergyFromLabel(labelText, sanitizeNutritionPer100g(bestNutrition));
       bestCount = nutritionFieldCount(bestNutrition);
+    }
+
+    if (bestNutrition && combinedText.trim()) {
+      bestNutrition = refineEnergyFromLabel(
+        combinedText,
+        sanitizeNutritionPer100g(bestNutrition)
+      );
+      bestCount = nutritionFieldCount(bestNutrition);
+    }
+
+    const combinedIng = sanitizeIngredientsText(extractIngredientsFromOcr(combinedText));
+    if (combinedIng.length > ingredientsText.length) {
+      ingredientsText = combinedIng;
     }
 
     const barcode = pickBestBarcode(barcodesFound);
@@ -712,7 +918,7 @@ async function fetchImageBuffer(url) {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       },
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return null;
     const contentType = res.headers.get('content-type') || '';

@@ -1,5 +1,5 @@
 import { scoreAdditives, parseIngredientsWithSentiment } from './ingredients.js';
-import { buildHealthScore, buildVariantSummaryLine } from './health.js';
+import { buildHealthScore, buildVariantSummaryLine, gradeFromTotal } from './health.js';
 import { inferNutritionFromIngredients } from './ingredientInference.js';
 import {
   parseVariantBlocks,
@@ -8,13 +8,6 @@ import {
   assignBlocksToTitleVariants,
   dedupeNutritionBlocks,
 } from './variantParse.js';
-
-/**
- * @param {number} total
- */
-function gradeFromTotal(total) {
-  return total >= 80 ? 'A' : total >= 65 ? 'B' : total >= 50 ? 'C' : total >= 35 ? 'D' : 'E';
-}
 
 /**
  * @param {string} a

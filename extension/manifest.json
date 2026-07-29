@@ -1,16 +1,18 @@
 {
   "manifest_version": 3,
   "name": "EcoHealth Lens",
-  "version": "1.6.8",
+  "version": "1.9.26",
   "description": "Eco and health scores for Amazon India products — informational only.",
   "permissions": [
     "storage",
     "sidePanel",
-    "activeTab"
+    "activeTab",
+    "tabs"
   ],
   "host_permissions": [
     "https://www.amazon.in/*",
-    "https://ecohealth-6axx.onrender.com/*"
+    "https://ecohealth-6axx.onrender.com/*",
+    "http://localhost:3000/*"
   ],
   "background": {
     "service_worker": "background/service-worker.js",

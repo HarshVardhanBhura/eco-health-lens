@@ -80,7 +80,7 @@
     },
     {
       "id": "palm_oil",
-      "aliases": ["palm oil", "palm kernel oil", "palmolein"],
+      "aliases": ["palm oil", "palm kernel oil", "palmolein", "refined palmolein", "palmolew", "palmoleir"],
       "severity": "medium",
       "reason": "Palm oil — high saturated fat (~50%); limit if watching heart health"
     },

@@ -3,6 +3,9 @@ import { extractBarcodesFromBuffers, offHasUsableNutrition } from '../services/b
 import { extractFromProductImages } from '../services/imageOcr.js';
 import { mergeProductData } from '../services/merge.js';
 import { detectProductType } from '../scoring/detectProductType.js';
+import { detectProduce, applyProduceNutrition } from '../scoring/produce.js';
+import { detectWholeFood, applyWholeFoodNutrition } from '../scoring/wholeFoods.js';
+import { fetchProduceNutrition } from '../services/usdaFdc.js';
 import { scoreAdditives, parseIngredientsWithSentiment } from '../scoring/ingredients.js';
 import { buildHealthScore } from '../scoring/health.js';
 import { buildEcoScore } from '../scoring/eco.js';
@@ -15,6 +18,7 @@ import {
   nutritionFieldCount,
   hasPackLabelSection,
   hasFullNutritionTable,
+  hasCoreNutritionForScore,
 } from '../scoring/nutritionParse.js';
 
 const DISCLAIMER =
@@ -38,6 +42,7 @@ function validatePayload(payload) {
 function computeConfidence(merged, sources) {
   const hasOff = sources.includes('open_food_facts');
   const hasImageNutrition = Boolean(merged.nutrition?._fromImage);
+  const hasCore = hasCoreNutritionForScore(merged.nutrition);
   const hasTableNutrition =
     merged.nutrition &&
     Object.keys(merged.nutrition).filter(
@@ -48,14 +53,16 @@ function computeConfidence(merged, sources) {
   const hasIngredients = (merged.ingredientsText || '').length > 10;
   const richIngredients = hasRichIngredientList(merged.ingredientsText || '');
 
-  if (hasOff && (hasTableNutrition || hasImageNutrition || hasInferredNutrition) && hasIngredients)
-    return 'high';
-  if ((hasTableNutrition || hasImageNutrition) && hasIngredients) return 'high';
+  // Sparse OFF stubs (energy+fat only) must not look "medium/high".
+  if (hasOff && hasCore && hasIngredients) return 'high';
+  if ((hasImageNutrition || hasCore) && hasIngredients) return 'high';
   if (hasImageNutrition && richIngredients) return 'high';
+  if (hasCore && hasOff) return 'medium';
   if (hasInferredNutrition && richIngredients) return 'medium';
   if (richIngredients && hasIngredients) return 'medium';
-  if ((hasTableNutrition || hasInferredNutrition) && (hasOff || hasTableNutrition)) return 'medium';
-  if (hasIngredients && (hasOff || hasTableNutrition)) return 'medium';
+  if (hasCore && (hasTableNutrition || hasImageNutrition)) return 'medium';
+  if (hasIngredients && hasCore) return 'medium';
+  if (hasOff && !hasCore) return 'low';
   return 'low';
 }
 
@@ -64,10 +71,16 @@ function computeConfidence(merged, sources) {
  */
 export async function analyzeProduct(payload) {
   const key = cacheKey(payload);
-  const hit = getCached(key);
+  // A manual retry (forceRefresh) or a targeted gallery-image re-analysis must
+  // re-run rather than return a previously cached (possibly weak) result.
+  const bypassCache = payload.forceRefresh === true || payload.ocrSelectedOnly === true;
+  const hit = bypassCache ? null : getCached(key);
   if (hit) return hit;
 
   let imageData = null;
+  // Fresh fruit/veg has no barcode, label, or ingredient list — detect it early
+  // so we can skip the (slow, pointless) image OCR and score it as a whole food.
+  const produce = detectProduce(payload);
   const likelyFood =
     detectProductType(payload) !== 'non_food' ||
     Boolean(payload.nutrition) ||
@@ -95,19 +108,32 @@ export async function analyzeProduct(payload) {
   if (payload.barcode && !pageBarcode) {
     console.warn('[EcoHealth] ignoring invalid page barcode:', payload.barcode);
   }
-  const barcodesToTry = [...new Set([pageBarcode].filter(Boolean))];
+  const clientBarcode =
+    payload.clientDetectedBarcode &&
+    /^\d{8,14}$/.test(payload.clientDetectedBarcode) &&
+    (payload.clientDetectedBarcode.length !== 13 ||
+      isValidEan13(payload.clientDetectedBarcode))
+      ? payload.clientDetectedBarcode
+      : null;
+  if (payload.clientDetectedBarcode && !clientBarcode) {
+    console.warn('[EcoHealth] ignoring invalid client barcode:', payload.clientDetectedBarcode);
+  }
+  let barcodesToTry = [...new Set([pageBarcode, clientBarcode].filter(Boolean))];
   let offHit = barcodesToTry.length ? await fetchFirstByBarcodes(barcodesToTry) : null;
 
-  // Fast barcode scan from pack photos before heavy nutrition-table OCR.
-  if (!offHit && likelyFood && hasBuffers && !skipHeavyOcr) {
+  // Fast barcode scan from pack photos BEFORE heavy nutrition-table OCR.
+  // Pack EANs override a page-text barcode that missed OFF (related-SKU noise).
+  if (likelyFood && hasBuffers && !skipHeavyOcr && !produce.isProduce) {
     const quickScan = await extractBarcodesFromBuffers(payload.productImageBuffers, {
       maxImages: 8,
     });
-    for (const b of [quickScan.barcode, ...(quickScan.barcodes || [])].filter(Boolean)) {
-      if (!barcodesToTry.includes(b)) barcodesToTry.push(b);
-    }
-    if (barcodesToTry.length > (payload.barcode ? 1 : 0)) {
+    const packCodes = [quickScan.barcode, ...(quickScan.barcodes || [])].filter(Boolean);
+    if (packCodes.length) {
+      // Pack-decoded codes first so OFF lookup prefers the EAN on the listing's photos.
+      barcodesToTry = [...new Set([...packCodes, ...barcodesToTry])];
       offHit = await fetchFirstByBarcodes(barcodesToTry);
+    } else if (!offHit && barcodesToTry.length) {
+      // Keep prior page/client OFF miss as-is.
     }
     if (quickScan.barcode && !imageData) {
       imageData = {
@@ -128,9 +154,11 @@ export async function analyzeProduct(payload) {
     !skipHeavyOcr &&
     !richPageData &&
     !offSufficient &&
+    !(produce.isProduce && !offHit) &&
     (likelyFood ||
       payload.ocrSelectedOnly === true ||
       payload.forceImageOcr === true);
+
 
   if (runImageOcr && (payload.productImages?.length || hasBuffers)) {
     const fullOcr = await extractFromProductImages(payload.productImages || [], {
@@ -138,7 +166,13 @@ export async function analyzeProduct(payload) {
       imageBuffers: payload.productImageBuffers,
       ocrSelectedOnly: payload.ocrSelectedOnly === true,
       autoNutritionOcr: payload.autoNutritionOcr === true,
-      ocrBudgetMs: payload.ocrSelectedOnly ? 24_000 : offHit ? 18_000 : 28_000,
+      ocrBudgetMs: payload.ocrSelectedOnly
+        ? 30_000
+        : hasBuffers && payload.autoNutritionOcr
+          ? 70_000
+          : offHit
+            ? 18_000
+            : 45_000,
     });
     imageData = fullOcr || imageData;
     for (const b of [imageData?.barcode, ...(imageData?.barcodes || [])].filter(Boolean)) {
@@ -150,9 +184,69 @@ export async function analyzeProduct(payload) {
     }
   }
 
+  offProduct = offHit?.product || offProduct;
+
   const { merged, sources } = await mergeProductData(payload, offProduct, imageData);
-  const productType = detectProductType(merged);
-  const confidence = computeConfidence(merged, sources);
+
+  // Pack barcode from gallery OCR beats a page-text EAN that missed OFF.
+  if (offHit?.barcode && merged.barcode && offHit.barcode !== merged.barcode) {
+    merged.barcode = offHit.barcode;
+  } else if (imageData?.barcode && !offHit) {
+    const packBc = imageData.barcode;
+    const packOff = await fetchFirstByBarcodes([packBc]);
+    if (packOff) {
+      offHit = packOff;
+      offProduct = packOff.product;
+      merged.barcode = packBc;
+    }
+  }
+
+  // Fresh produce with no OFF match: supply nutrition from the bundled USDA table,
+  // falling back to the live USDA API for items we don't ship.
+  if (produce.isProduce && !offProduct) {
+    let produceNutrition = produce.nutrition;
+    let produceSource = /** @type {'produce_db' | 'usda'} */ ('produce_db');
+    if (!produceNutrition) {
+      produceNutrition = await fetchProduceNutrition(produce.query || produce.name);
+      produceSource = 'usda';
+    }
+    if (produceNutrition && nutritionFieldCount(produceNutrition) >= 2) {
+      applyProduceNutrition(merged, produceNutrition, produce, produceSource, sources);
+    }
+  }
+
+  // Single-ingredient whole foods (hemp seeds, almonds, oats, …) with no pack table
+  // and no usable OFF macros: use bundled typical values (or live USDA) as an estimate.
+  if (
+    !merged.isFreshProduce &&
+    !hasCoreNutritionForScore(merged.nutrition) &&
+    !merged.nutritionInferred
+  ) {
+    const whole = detectWholeFood(merged);
+    if (whole.isWholeFood) {
+      let wholeNutrition = whole.nutrition;
+      let wholeSource = /** @type {'whole_food_db' | 'usda'} */ ('whole_food_db');
+      if (!wholeNutrition || nutritionFieldCount(wholeNutrition) < 2) {
+        const live = await fetchProduceNutrition(whole.query || whole.name);
+        if (live && nutritionFieldCount(live) >= 2) {
+          wholeNutrition = live;
+          wholeSource = 'usda';
+        }
+      }
+      if (wholeNutrition && nutritionFieldCount(wholeNutrition) >= 2) {
+        applyWholeFoodNutrition(merged, whole, wholeNutrition, wholeSource, sources);
+      }
+    }
+  }
+
+  const productType = merged.isFreshProduce ? 'food' : detectProductType(merged);
+  const confidence = merged.isFreshProduce
+    ? merged.produceNutritionSource === 'usda'
+      ? 'medium'
+      : 'high'
+    : merged.isWholeFoodReference
+      ? 'medium'
+      : computeConfidence(merged, sources);
   const labelNutritionConfident =
     Boolean(merged.nutrition?._fromImage) ||
     isConfidentLabelNutrition(merged.nutrition, imageData?.text || '');
@@ -199,12 +293,24 @@ export async function analyzeProduct(payload) {
   } else if (showHealth) {
     result.health = buildHealthScore(merged, additiveResult);
     const macroCount = result.health.components?.macros?.items?.length || 0;
+    const estimatedFromIngredients = Boolean(merged.nutritionInferred);
+    const hasCore = hasCoreNutritionForScore(merged.nutrition);
     const hasRichNutrition =
-      Boolean(offProduct) ||
+      hasCore ||
       labelNutritionConfident ||
-      merged.nutritionInferred ||
-      macroCount >= 2;
-    if (confidence === 'low' && !hasRichNutrition) {
+      estimatedFromIngredients ||
+      (macroCount >= 4 && !merged.offNutritionSparse);
+    // An ingredient-based estimate is a usable (if rough) score — surface it
+    // clearly as an estimate rather than failing with "insufficient data".
+    if (estimatedFromIngredients) {
+      result.health.estimated = true;
+      result.estimated = true;
+    }
+    // Sparse OFF / energy+fat-only stubs: do not publish a lookalike final score.
+    if (!hasRichNutrition || (merged.offNutritionSparse && !hasCore && !labelNutritionConfident)) {
+      result.health.insufficientData = true;
+      if (confidence !== 'high') result.confidence = 'low';
+    } else if (confidence === 'low' && !hasRichNutrition) {
       result.health.insufficientData = true;
     }
   }
@@ -218,26 +324,70 @@ export async function analyzeProduct(payload) {
   if (productType === 'non_food' && result.eco?.insufficientData) {
     result.message =
       'No reliable eco rating — material or fabric composition was not found on this listing (e.g. Material / Fabric field).';
-  } else if (productType === 'food' && sources.includes('open_food_facts') && !result.variants?.length) {
+  } else if (merged.isFreshProduce && !result.variants?.length) {
+    const kind =
+      merged.produceType === 'fruit'
+        ? 'fruit'
+        : merged.produceType === 'vegetable'
+          ? 'vegetable'
+          : 'produce';
+    const src =
+      merged.produceNutritionSource === 'usda'
+        ? 'USDA FoodData Central'
+        : 'a USDA / IFCT reference table';
+    result.message = `Fresh ${kind} — scored as a whole, unprocessed food. Nutrition shown is typical for this produce (varies by variety and ripeness), from ${src}.`;
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    sources.includes('open_food_facts') &&
+    (merged.offNutritionSparse || !hasCoreNutritionForScore(merged.nutrition)) &&
+    result.health?.insufficientData &&
+    !result.variants?.length
+  ) {
+    result.message =
+      "This barcode's Open Food Facts record is incomplete, so a comparable health rating cannot be calculated. Select a pack photo with the nutrition table if available.";
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    sources.includes('open_food_facts') &&
+    !result.variants?.length
+  ) {
     result.message = offHit?.barcode
       ? `Nutrition from Open Food Facts (barcode ${offHit.barcode}).`
       : 'Nutrition from Open Food Facts.';
   } else if (
-    productType === 'food' &&
+    (productType === 'food' || productType === 'ambiguous') &&
     (merged.nutrition?._fromImage ||
       isConfidentLabelNutrition(merged.nutrition, imageData?.text || '')) &&
     !result.variants?.length
   ) {
     result.message =
       'Nutrition read from product packaging images (pack label OCR).';
-  } else if (productType === 'food' && merged.packLabelRead && !result.variants?.length) {
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    merged.packLabelRead &&
+    !result.variants?.length
+  ) {
     result.message =
       'Pack label read from product images (ingredients from label). Open Food Facts had no barcode match.';
-  } else if (productType === 'food' && merged.nutritionInferred && !result.variants?.length) {
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    merged.isWholeFoodReference &&
+    !result.variants?.length
+  ) {
+    const foodName = merged.wholeFoodName || 'this food';
+    const src =
+      merged.wholeFoodNutritionSource === 'usda'
+        ? 'USDA FoodData Central'
+        : 'a USDA-aligned reference table';
+    result.message = `No pack nutrition table found — scored using typical values for ${foodName} from ${src} (varies by brand and processing). Not this pack’s label.`;
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    merged.nutritionInferred &&
+    !result.variants?.length
+  ) {
     result.message =
       'Macros estimated from ingredient list and pack weight — not from an official nutrition label.';
   } else if (
-    productType === 'food' &&
+    (productType === 'food' || productType === 'ambiguous') &&
     imageData?.ocrAttempted &&
     !labelNutritionConfident &&
     !merged.nutritionInferred &&
@@ -245,17 +395,34 @@ export async function analyzeProduct(payload) {
   ) {
     result.message =
       'Could not read the nutrition table from pack images — try clicking the nutrition label thumbnail in the gallery, then refresh.';
-  } else if (productType === 'food' && confidence === 'low') {
+  } else if ((productType === 'food' || productType === 'ambiguous') && confidence === 'low') {
     result.message =
       'Limited product data — a full ingredient list or nutrition table on the listing improves accuracy.';
+  } else if (
+    productType === 'non_food' &&
+    result.eco &&
+    !result.eco.insufficientData &&
+    result.eco.total != null
+  ) {
+    result.message =
+      'Eco score based on materials mentioned on this listing (not a food / health rating).';
+    if (confidence === 'low') result.confidence = 'medium';
   } else if (confidence === 'low') {
     result.message = 'Limited product data — scores may be incomplete.';
   }
 
-  if (productType === 'food' && confidence === 'low' && !result.variants?.length) {
+  if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    confidence === 'low' &&
+    !result.variants?.length
+  ) {
     /** @type {string[]} */
     const tips = [];
-    if (!offProduct && barcodesToTry.length) {
+    if (merged.offNutritionSparse || (offProduct && !hasCoreNutritionForScore(merged.nutrition))) {
+      tips.push(
+        "This barcode is in Open Food Facts, but key nutrients (sugar, salt, protein/carbs) are missing — pack-label photos are needed for a comparable score."
+      );
+    } else if (!offProduct && barcodesToTry.length) {
       tips.push(
         'This barcode is not in Open Food Facts — we try to read nutrition from pack photos when available.'
       );
@@ -293,6 +460,8 @@ export async function analyzeProduct(payload) {
     barcode: merged.barcode || offHit?.barcode || null,
     barcodesTried: [...new Set(barcodesToTry)],
     offMatched: Boolean(offProduct),
+    offNutritionSparse: Boolean(merged.offNutritionSparse),
+    nutritionComplete: hasCoreNutritionForScore(merged.nutrition),
     ocrRan: Boolean(imageData?.sources?.includes('product_image_ocr')),
     ocrImageCount: imageData?.ocrImageCount ?? 0,
     ocrParsedFields: imageData?.ocrParsedFields ?? nutritionFieldCount(merged.nutrition),
@@ -307,7 +476,11 @@ export async function analyzeProduct(payload) {
       ? imageData.text.replace(/\s+/g, ' ').trim().slice(0, 180)
       : null,
     autoNutritionOcr: Boolean(payload.autoNutritionOcr),
-    nutritionSource: sources.includes('open_food_facts')
+    nutritionSource: merged.isFreshProduce
+      ? merged.produceNutritionSource || 'produce_db'
+      : merged.isWholeFoodReference
+        ? merged.wholeFoodNutritionSource || 'whole_food_db'
+      : sources.includes('open_food_facts')
       ? 'open_food_facts'
       : labelNutritionConfident
         ? 'label_ocr'
@@ -331,12 +504,23 @@ export async function analyzeProduct(payload) {
       : null,
   };
 
-  const cacheable =
+
+  const WEAK_TTL_SECONDS = 6 * 60 * 60;
+  const strongResult =
     labelNutritionConfident ||
     merged.packLabelRead ||
     sources.includes('open_food_facts') ||
     (!merged.nutritionInferred && confidence !== 'low');
-  if (cacheable) setCached(key, result);
+  // Cache weak/estimated/insufficient results too, but only briefly — so reloads
+  // are instant instead of re-running the full OCR pipeline, while still being
+  // re-checked within hours (and bypassable via the badge retry / image click).
+  const weakResult =
+    merged.nutritionInferred || confidence === 'low' || Boolean(result.health?.insufficientData);
+  if (strongResult) {
+    setCached(key, result);
+  } else if (weakResult) {
+    setCached(key, result, WEAK_TTL_SECONDS);
+  }
 
   return result;
 }

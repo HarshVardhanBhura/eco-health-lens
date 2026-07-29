@@ -1,8 +1,72 @@
-import { extractBarcodeFromText } from '../scoring/nutritionParse.js';
+import { extractBarcodeFromText, isValidEan13 } from '../scoring/nutritionParse.js';
 
 /**
- * Fast digit-only OCR pass to read EAN barcodes from pack photos.
- * Much cheaper than full nutrition-table OCR — run before OFF lookup.
+ * Decode barcodes from an image buffer using zxing-wasm (real 1D decoder,
+ * ~200 ms per image — far more reliable than digit OCR on bar patterns).
+ * @param {Buffer} buffer
+ * @returns {Promise<string[]>}
+ */
+async function decodeBarcodesWithZxing(buffer) {
+  let readBarcodes;
+  try {
+    ({ readBarcodes } = await import('zxing-wasm/reader'));
+  } catch {
+    return [];
+  }
+  try {
+    const results = await readBarcodes(new Blob([buffer]), {
+      tryHarder: true,
+      formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E'],
+      maxNumberOfSymbols: 2,
+    });
+    return (results || [])
+      .filter((r) => r?.isValid && /^\d{8,13}$/.test(r.text || ''))
+      .map((r) => r.text);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * @param {string} digits
+ */
+function isTrustedBarcode(digits) {
+  if (!/^\d{8,13}$/.test(digits)) return false;
+  // Always require a valid EAN-13 checksum for 13-digit codes.
+  if (digits.length === 13) return isValidEan13(digits);
+  // 12-digit UPC-A / specialty pack codes (e.g. Urban Platter 7010…): prefer
+  // checksum-valid UPC, but still accept decoder hits — house barcodes often
+  // fail retail checksum yet match OFF / pack print exactly.
+  if (digits.length === 12) {
+    return isValidEan13(`0${digits}`) || /^[1-9]\d{11}$/.test(digits);
+  }
+  // 8-digit OCR hits are usually FSSAI/licence noise on pack photos — never
+  // use them for OFF lookup (real India retail EANs are 13-digit 890…).
+  if (digits.length === 8) return false;
+  return false;
+}
+
+/**
+ * Prefer India FMCG EANs (890…) and longer checksum-valid codes.
+ * @param {string[]} barcodes
+ * @param {{ fromBarcodeRole?: Set<string> }} [opts]
+ */
+function pickPreferredBarcode(barcodes, opts = {}) {
+  const list = [...new Set(barcodes.filter(Boolean))];
+  if (!list.length) return null;
+  const fromRole = opts.fromBarcodeRole || new Set();
+  const rank = (b) =>
+    (fromRole.has(b) ? 100 : 0) +
+    (b.length === 13 && b.startsWith('890') ? 50 : 0) +
+    (b.length === 13 && isValidEan13(b) ? 20 : 0) +
+    b.length;
+  return list.sort((a, b) => rank(b) - rank(a))[0] || null;
+}
+
+/**
+ * Barcode extraction from pack photos: zxing-wasm decode first (cheap and
+ * accurate), then a digit-only Tesseract pass for the printed digits under
+ * the bars. Run before OFF lookup.
  * @param {Array<{ base64: string, mimeType?: string, url?: string, barcodeImage?: boolean }>} imageBuffers
  * @param {{ maxImages?: number }} [options]
  */
@@ -19,58 +83,82 @@ export async function extractBarcodesFromBuffers(imageBuffers, options = {}) {
 
   if (!buffers.length) return { barcode: null, barcodes: [], sources: [] };
 
-  let createWorker;
-  try {
-    ({ createWorker } = await import('tesseract.js'));
-  } catch {
-    return { barcode: null, barcodes: [], sources: [] };
-  }
-
   /** @type {Set<string>} */
   const barcodesFound = new Set();
-  let worker;
+  /** @type {Set<string>} */
+  const fromBarcodeRole = new Set();
 
-  try {
-    worker = await createWorker('eng');
-    await worker.setParameters({
-      tessedit_pageseg_mode: '6',
-      tessedit_char_whitelist: '0123456789',
-    });
-
-    for (const bufImg of buffers) {
-      if (!bufImg?.base64) continue;
-      let buffer;
-      try {
-        buffer = Buffer.from(bufImg.base64, 'base64');
-      } catch {
-        continue;
-      }
-      const result = await worker.recognize(buffer);
-      const text = result?.data?.text || '';
-      const b = extractBarcodeFromText(text);
-      if (b) barcodesFound.add(b);
-      const compact = text.replace(/\D/g, '');
-      for (const m of compact.match(/890\d{10}/g) || []) {
-        barcodesFound.add(m);
-      }
-      if (barcodesFound.size) break;
+  const decoded = [];
+  for (const bufImg of buffers) {
+    if (!bufImg?.base64) continue;
+    let buffer;
+    try {
+      buffer = Buffer.from(bufImg.base64, 'base64');
+    } catch {
+      continue;
     }
-  } finally {
-    if (worker) {
+    decoded.push({ bufImg, buffer });
+    const codes = await decodeBarcodesWithZxing(buffer);
+    for (const code of codes) {
+      if (!isTrustedBarcode(code)) continue;
+      barcodesFound.add(code);
+      // Only dedicated barcode-role slides get priority — barcodeImage is also
+      // set on back-of-pack buffers which may carry a related-SKU EAN.
+      if (bufImg.imageRole === 'barcode') {
+        fromBarcodeRole.add(code);
+      }
+    }
+  }
+
+  // Only fall back to digit OCR when the real decoder found nothing — OCR of
+  // bar patterns misreads licence numbers and stray digits as barcodes.
+  if (!barcodesFound.size && decoded.length) {
+    let createWorker;
+    try {
+      ({ createWorker } = await import('tesseract.js'));
+    } catch {
+      createWorker = null;
+    }
+    if (createWorker) {
+      let worker;
       try {
-        await worker.terminate();
-      } catch {
-        /* ignore */
+        worker = await createWorker('eng');
+        await worker.setParameters({
+          tessedit_pageseg_mode: '6',
+          tessedit_char_whitelist: '0123456789',
+        });
+        for (const { buffer, bufImg } of decoded) {
+          const result = await worker.recognize(buffer);
+          const text = result?.data?.text || '';
+          const b = extractBarcodeFromText(text);
+          if (b && isTrustedBarcode(b)) {
+            barcodesFound.add(b);
+            if (bufImg.imageRole === 'barcode') fromBarcodeRole.add(b);
+          }
+          const compact = text.replace(/\D/g, '');
+          for (const m of compact.match(/890\d{10}/g) || []) {
+            if (isValidEan13(m)) {
+              barcodesFound.add(m);
+              if (bufImg.imageRole === 'barcode') fromBarcodeRole.add(m);
+            }
+          }
+          if (barcodesFound.size) break;
+        }
+      } finally {
+        if (worker) {
+          try {
+            await worker.terminate();
+          } catch {
+            /* ignore */
+          }
+        }
       }
     }
   }
 
   const barcodes = [...barcodesFound];
-  const barcode =
-    barcodes.find((b) => b.length === 13 && b.startsWith('890')) ||
-    barcodes.find((b) => b.length === 13) ||
-    barcodes[0] ||
-    null;
+  const barcode = pickPreferredBarcode(barcodes, { fromBarcodeRole });
+
 
   if (barcode) {
     console.info('[EcoHealth] barcode scan found:', barcode);
@@ -89,10 +177,13 @@ export async function extractBarcodesFromBuffers(imageBuffers, options = {}) {
 export function offHasUsableNutrition(product) {
   if (!product) return false;
   const n = product.nutriments || {};
-  return (
-    n['energy-kcal_100g'] != null ||
-    n.proteins_100g != null ||
-    n.carbohydrates_100g != null ||
-    product.nutriscore_grade != null
-  );
+  // "unknown"/"not-applicable" grades are OFF placeholders, not data.
+  const realGrade = /^[a-e]$/i.test(product.nutriscore_grade || '');
+  // Energy alone (or energy+fat) is a stub — without carbs/protein/sugar the
+  // health score is skewed, so keep OCR running to fill the gaps.
+  const hasCoreMacros =
+    n['energy-kcal_100g'] != null &&
+    (n.proteins_100g != null || n.carbohydrates_100g != null) &&
+    n.sugars_100g != null;
+  return realGrade || hasCoreMacros;
 }

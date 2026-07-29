@@ -4,6 +4,12 @@ import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+/** More-specific materials should not also count their generic parent. */
+const SUPPRESS_WHEN_PRESENT = {
+  organic_cotton: ['cotton'],
+  recycled_polyester: ['polyester'],
+};
+
 /** @type {{ materials: Array<{ id: string, name: string, aliases: string[], impact: number, reason: string }> } | null} */
 let db = null;
 
@@ -16,6 +22,50 @@ function loadDb() {
     }
   }
   return db;
+}
+
+/**
+ * Titles often split modifiers: "Organic 100% Egyptian Cotton" has no contiguous
+ * "organic cotton". Allow a short gap between the two words.
+ * @param {string} lower
+ * @param {string} left
+ * @param {string} right
+ * @param {number} [maxGap]
+ */
+function hasNearPhrase(lower, left, right, maxGap = 40) {
+  const re = new RegExp(
+    `\\b${left}\\b[\\w\\s%.\\-]{0,${maxGap}}\\b${right}\\b`,
+    'gi'
+  );
+  let m;
+  while ((m = re.exec(lower)) !== null) {
+    if (isNegatedOrganic(lower, m.index)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** @param {string} lower @param {number} index */
+function isNegatedOrganic(lower, index) {
+  const before = lower.slice(Math.max(0, index - 4), index);
+  return /non[-\s]?$/i.test(before);
+}
+
+/**
+ * Find alias without matching through "non-organic …".
+ * @param {string} lower
+ * @param {string} alias
+ */
+function findAlias(lower, alias) {
+  let idx = 0;
+  while ((idx = lower.indexOf(alias, idx)) !== -1) {
+    if (alias.startsWith('organic') && isNegatedOrganic(lower, idx)) {
+      idx += 1;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -40,7 +90,7 @@ function detectFromBlob(blob) {
     if (found.has(mat.id)) continue;
     for (const alias of mat.aliases) {
       if (alias.length < 4) continue;
-      if (lower.includes(alias)) {
+      if (findAlias(lower, alias)) {
         found.set(mat.id, {
           id: mat.id,
           name: mat.name,
@@ -50,6 +100,36 @@ function detectFromBlob(blob) {
         break;
       }
     }
+  }
+
+  // Split phrases Amazon titles use a lot ("Organic 100% Egyptian Cotton").
+  const byId = Object.fromEntries(loadDb().materials.map((mat) => [mat.id, mat]));
+  if (!found.has('organic_cotton') && hasNearPhrase(lower, 'organic', 'cotton')) {
+    const mat = byId.organic_cotton;
+    if (mat) {
+      found.set(mat.id, {
+        id: mat.id,
+        name: mat.name,
+        impact: mat.impact,
+        reason: mat.reason,
+      });
+    }
+  }
+  if (!found.has('recycled_polyester') && hasNearPhrase(lower, 'recycled', 'polyester')) {
+    const mat = byId.recycled_polyester;
+    if (mat) {
+      found.set(mat.id, {
+        id: mat.id,
+        name: mat.name,
+        impact: mat.impact,
+        reason: mat.reason,
+      });
+    }
+  }
+
+  for (const [specific, generics] of Object.entries(SUPPRESS_WHEN_PRESENT)) {
+    if (!found.has(specific)) continue;
+    for (const g of generics) found.delete(g);
   }
 
   return [...found.values()];
@@ -62,8 +142,12 @@ function matchMaterial(fragment) {
   const lower = fragment.toLowerCase().trim();
   for (const mat of loadDb().materials) {
     for (const alias of mat.aliases) {
-      if (lower.includes(alias)) return mat;
+      if (findAlias(lower, alias)) return mat;
     }
+  }
+  // Split "organic … cotton" inside a % fragment too.
+  if (hasNearPhrase(lower, 'organic', 'cotton')) {
+    return loadDb().materials.find((mat) => mat.id === 'organic_cotton') || null;
   }
   return null;
 }
@@ -73,7 +157,13 @@ function matchMaterial(fragment) {
  * @returns {{ detected: Array<object>, scoreDelta: number, rationale: Array<{ text: string, type: string }> } | null}
  */
 export function scoreMaterials(merged) {
-  const blob = [merged.materialsText || '', merged.ingredientsText || ''].join(' ');
+  // Title often carries the only material cue on housewares ("Plastic Pedal Bin")
+  // when Amazon has no dedicated Material bullet.
+  const blob = [
+    merged.materialsText || '',
+    merged.ingredientsText || '',
+    merged.title || '',
+  ].join(' ');
 
   if (!blob.trim()) return null;
 
@@ -90,7 +180,7 @@ export function scoreMaterials(merged) {
     weightedImpact += d.impact * w;
     weightSum += w;
     const pctLabel = d.percent != null ? ` (${d.percent}%)` : '';
-    const type = d.impact >= 5 ? 'positive' : d.impact <= -5 ? 'negative' : 'neutral';
+    const type = d.impact >= 15 ? 'positive' : d.impact <= -15 ? 'negative' : 'neutral';
     rationale.push({
       text: `${d.name}${pctLabel}: ${d.reason}`,
       type,

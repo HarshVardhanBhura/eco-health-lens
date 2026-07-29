@@ -1,0 +1,284 @@
+{
+  "_source": "Per 100 g typical values for single-ingredient whole foods (seeds, nuts, dry grains/legumes). Prefer USDA FoodData Central SR Legacy / Foundation (CC0). Values vary by variety and processing (hulled vs whole, roasted vs raw). Used only when the listing has no pack nutrition table or OFF macros — scored as an estimate.",
+  "items": [
+    {
+      "key": "hemp_seeds",
+      "name": "Hemp seeds",
+      "type": "seed",
+      "serving_g": 30,
+      "usda_query": "hemp seeds",
+      "aliases": [
+        "hemp seeds",
+        "hemp seed",
+        "hemp hearts",
+        "himalayan hemp seeds",
+        "raw hemp seeds",
+        "unshelled hemp seeds"
+      ],
+      "nutrition": {
+        "energy_kcal": 553,
+        "protein_g": 31.6,
+        "carbs_g": 8.7,
+        "fat_g": 48.8,
+        "fiber_g": 4,
+        "sugar_g": 1.5,
+        "sodium_mg": 5
+      }
+    },
+    {
+      "key": "chia_seeds",
+      "name": "Chia seeds",
+      "type": "seed",
+      "serving_g": 28,
+      "usda_query": "chia seeds",
+      "aliases": ["chia seeds", "chia seed", "chia"],
+      "nutrition": {
+        "energy_kcal": 486,
+        "protein_g": 16.5,
+        "carbs_g": 42.1,
+        "fat_g": 30.7,
+        "fiber_g": 34.4,
+        "sugar_g": 0,
+        "sodium_mg": 16
+      }
+    },
+    {
+      "key": "flax_seeds",
+      "name": "Flax seeds",
+      "type": "seed",
+      "serving_g": 28,
+      "usda_query": "flaxseed",
+      "aliases": ["flax seeds", "flax seed", "flaxseeds", "flaxseed", "linseed", "alsi"],
+      "nutrition": {
+        "energy_kcal": 534,
+        "protein_g": 18.3,
+        "carbs_g": 28.9,
+        "fat_g": 42.2,
+        "fiber_g": 27.3,
+        "sugar_g": 1.6,
+        "sodium_mg": 30
+      }
+    },
+    {
+      "key": "pumpkin_seeds",
+      "name": "Pumpkin seeds",
+      "type": "seed",
+      "serving_g": 28,
+      "usda_query": "pumpkin seeds",
+      "aliases": ["pumpkin seeds", "pumpkin seed", "pepitas", "kaddu ke beej"],
+      "nutrition": {
+        "energy_kcal": 559,
+        "protein_g": 30.2,
+        "carbs_g": 10.7,
+        "fat_g": 49,
+        "fiber_g": 6,
+        "sugar_g": 1.4,
+        "sodium_mg": 7
+      }
+    },
+    {
+      "key": "sunflower_seeds",
+      "name": "Sunflower seeds",
+      "type": "seed",
+      "serving_g": 28,
+      "usda_query": "sunflower seed kernels",
+      "aliases": ["sunflower seeds", "sunflower seed"],
+      "nutrition": {
+        "energy_kcal": 584,
+        "protein_g": 20.8,
+        "carbs_g": 20,
+        "fat_g": 51.5,
+        "fiber_g": 8.6,
+        "sugar_g": 2.6,
+        "sodium_mg": 9
+      }
+    },
+    {
+      "key": "sesame_seeds",
+      "name": "Sesame seeds",
+      "type": "seed",
+      "serving_g": 28,
+      "usda_query": "sesame seeds",
+      "aliases": ["sesame seeds", "sesame seed", "til"],
+      "nutrition": {
+        "energy_kcal": 573,
+        "protein_g": 17.7,
+        "carbs_g": 23.4,
+        "fat_g": 49.7,
+        "fiber_g": 11.8,
+        "sugar_g": 0.3,
+        "sodium_mg": 11
+      }
+    },
+    {
+      "key": "almonds",
+      "name": "Almonds",
+      "type": "nut",
+      "serving_g": 28,
+      "usda_query": "almonds",
+      "aliases": ["almonds", "almond", "badam"],
+      "nutrition": {
+        "energy_kcal": 579,
+        "protein_g": 21.2,
+        "carbs_g": 21.6,
+        "fat_g": 49.9,
+        "fiber_g": 12.5,
+        "sugar_g": 4.4,
+        "sodium_mg": 1
+      }
+    },
+    {
+      "key": "walnuts",
+      "name": "Walnuts",
+      "type": "nut",
+      "serving_g": 28,
+      "usda_query": "walnuts",
+      "aliases": ["walnuts", "walnut", "akhrot"],
+      "nutrition": {
+        "energy_kcal": 654,
+        "protein_g": 15.2,
+        "carbs_g": 13.7,
+        "fat_g": 65.2,
+        "fiber_g": 6.7,
+        "sugar_g": 2.6,
+        "sodium_mg": 2
+      }
+    },
+    {
+      "key": "cashews",
+      "name": "Cashews",
+      "type": "nut",
+      "serving_g": 28,
+      "usda_query": "cashew nuts",
+      "aliases": ["cashews", "cashew", "kaju"],
+      "nutrition": {
+        "energy_kcal": 553,
+        "protein_g": 18.2,
+        "carbs_g": 30.2,
+        "fat_g": 43.8,
+        "fiber_g": 3.3,
+        "sugar_g": 5.9,
+        "sodium_mg": 12
+      }
+    },
+    {
+      "key": "peanuts",
+      "name": "Peanuts",
+      "type": "nut",
+      "serving_g": 28,
+      "usda_query": "peanuts",
+      "aliases": ["peanuts", "peanut", "moongphali", "groundnut", "groundnuts"],
+      "nutrition": {
+        "energy_kcal": 567,
+        "protein_g": 25.8,
+        "carbs_g": 16.1,
+        "fat_g": 49.2,
+        "fiber_g": 8.5,
+        "sugar_g": 4.7,
+        "sodium_mg": 18
+      }
+    },
+    {
+      "key": "pistachios",
+      "name": "Pistachios",
+      "type": "nut",
+      "serving_g": 28,
+      "usda_query": "pistachio nuts",
+      "aliases": ["pistachios", "pistachio", "pista"],
+      "nutrition": {
+        "energy_kcal": 560,
+        "protein_g": 20.2,
+        "carbs_g": 27.2,
+        "fat_g": 45.3,
+        "fiber_g": 10.6,
+        "sugar_g": 7.7,
+        "sodium_mg": 1
+      }
+    },
+    {
+      "key": "oats",
+      "name": "Oats",
+      "type": "grain",
+      "serving_g": 40,
+      "usda_query": "oats",
+      "aliases": ["rolled oats", "oat flakes", "whole oats", "oats", "oatmeal"],
+      "nutrition": {
+        "energy_kcal": 389,
+        "protein_g": 16.9,
+        "carbs_g": 66.3,
+        "fat_g": 6.9,
+        "fiber_g": 10.6,
+        "sugar_g": 0.99,
+        "sodium_mg": 2
+      }
+    },
+    {
+      "key": "quinoa",
+      "name": "Quinoa (uncooked)",
+      "type": "grain",
+      "serving_g": 45,
+      "usda_query": "quinoa uncooked",
+      "aliases": ["quinoa"],
+      "nutrition": {
+        "energy_kcal": 368,
+        "protein_g": 14.1,
+        "carbs_g": 64.2,
+        "fat_g": 6.1,
+        "fiber_g": 7,
+        "sugar_g": 0,
+        "sodium_mg": 5
+      }
+    },
+    {
+      "key": "brown_rice",
+      "name": "Brown rice (uncooked)",
+      "type": "grain",
+      "serving_g": 45,
+      "usda_query": "brown rice raw",
+      "aliases": ["brown rice", "whole grain rice"],
+      "nutrition": {
+        "energy_kcal": 370,
+        "protein_g": 7.9,
+        "carbs_g": 77.2,
+        "fat_g": 2.9,
+        "fiber_g": 3.5,
+        "sugar_g": 0.7,
+        "sodium_mg": 7
+      }
+    },
+    {
+      "key": "chickpeas",
+      "name": "Chickpeas (dry)",
+      "type": "legume",
+      "serving_g": 40,
+      "usda_query": "chickpeas raw",
+      "aliases": ["chickpeas", "chickpea", "chana", "kabuli chana", "garbanzo"],
+      "nutrition": {
+        "energy_kcal": 378,
+        "protein_g": 20.5,
+        "carbs_g": 63,
+        "fat_g": 6,
+        "fiber_g": 12.2,
+        "sugar_g": 10.7,
+        "sodium_mg": 24
+      }
+    },
+    {
+      "key": "lentils",
+      "name": "Lentils (dry)",
+      "type": "legume",
+      "serving_g": 40,
+      "usda_query": "lentils raw",
+      "aliases": ["lentils", "lentil", "masoor dal", "masoor"],
+      "nutrition": {
+        "energy_kcal": 352,
+        "protein_g": 24.6,
+        "carbs_g": 63.4,
+        "fat_g": 1.1,
+        "fiber_g": 10.7,
+        "sugar_g": 2,
+        "sodium_mg": 6
+      }
+    }
+  ]
+}

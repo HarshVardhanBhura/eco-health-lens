@@ -4,15 +4,25 @@
 
 import { API_BASE_URL } from '../shared/config.js';
 
-const CACHE_PREFIX = 'analysis:v41:';
+const CACHE_PREFIX = 'analysis:v73:';
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** @type {number | null} Tab that owns the open side panel */
+const PANEL_CONTEXT_KEY = 'panelContext';
+
+/** @type {number | null} Tab that owns the open side panel (mirrors session; SW may sleep) */
 let panelTabId = null;
 /** @type {number | null} Window where the panel was opened */
 let panelWindowId = null;
 
-chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+
+chrome.action.onClicked.addListener((tab) => {
+  if (!tab?.id) return;
+  rememberPanelContext(tab.id).then(async () => {
+    await setPanelForTab(tab.id);
+    openSidePanelNow(tab.id);
+  });
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   console.log('[EcoHealth] Extension installed');
@@ -24,9 +34,28 @@ chrome.runtime.onInstalled.addListener(() => {
 
 if (chrome.sidePanel?.onClosed) {
   chrome.sidePanel.onClosed.addListener(() => {
-    panelTabId = null;
-    panelWindowId = null;
+    clearPanelContext().catch(() => {});
   });
+}
+
+/**
+ * @returns {Promise<{ tabId: number | null, windowId: number | null }>}
+ */
+async function getPanelContext() {
+  const data = await chrome.storage.session.get(PANEL_CONTEXT_KEY);
+  const ctx = data[PANEL_CONTEXT_KEY];
+  if (ctx?.tabId != null) {
+    panelTabId = ctx.tabId;
+    panelWindowId = ctx.windowId ?? null;
+    return { tabId: ctx.tabId, windowId: ctx.windowId ?? null };
+  }
+  return { tabId: panelTabId, windowId: panelWindowId };
+}
+
+async function clearPanelContext() {
+  panelTabId = null;
+  panelWindowId = null;
+  await chrome.storage.session.remove(PANEL_CONTEXT_KEY);
 }
 
 /**
@@ -96,25 +125,26 @@ async function rememberPanelContext(tabId) {
   } catch {
     panelWindowId = null;
   }
+  await chrome.storage.session.set({
+    [PANEL_CONTEXT_KEY]: { tabId, windowId: panelWindowId },
+  });
 }
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
-  if (panelTabId == null) return;
-  if (activeInfo.tabId === panelTabId) return;
+  const { tabId: ownerTabId, windowId: ownerWindowId } = await getPanelContext();
+  if (ownerTabId == null) return;
+  if (activeInfo.tabId === ownerTabId) return;
 
-  const prevTabId = panelTabId;
-  const prevWindowId = panelWindowId;
-  panelTabId = null;
-  panelWindowId = null;
-  await closeSidePanel(prevTabId, prevWindowId);
+  await closeSidePanel(ownerTabId, ownerWindowId);
+  await clearPanelContext();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId !== panelTabId) return;
-  const prevWindowId = panelWindowId;
-  panelTabId = null;
-  panelWindowId = null;
-  closeSidePanel(tabId, prevWindowId).catch(() => {});
+  getPanelContext().then(({ tabId: ownerTabId, windowId: ownerWindowId }) => {
+    if (tabId !== ownerTabId) return;
+    closeSidePanel(tabId, ownerWindowId).catch(() => {});
+    clearPanelContext().catch(() => {});
+  });
 });
 
 /** Preserve user-gesture when opening from content-script click via port.connect */
@@ -171,12 +201,27 @@ async function getTabAnalysis(tabId) {
  * @param {import('../shared/types.js').ProductPayload} payload
  * @returns {Promise<import('../shared/types.js').AnalysisResult>}
  */
+let lastWakeAt = 0;
+/** @type {Promise<void> | null} */
+let wakeInFlight = null;
+const WAKE_FRESH_MS = 60_000;
+
 async function wakeBackend() {
-  try {
-    await fetch(`${API_BASE_URL}/v1/health`, { signal: AbortSignal.timeout(90_000) });
-  } catch (e) {
-    console.warn('[EcoHealth] backend wake', e?.message || e);
-  }
+  // Only actually ping once per minute; dedupe concurrent callers (Phase 1/2
+  // retries) so a cold start doesn't trigger several 90s health pings.
+  if (Date.now() - lastWakeAt < WAKE_FRESH_MS) return;
+  if (wakeInFlight) return wakeInFlight;
+  wakeInFlight = (async () => {
+    try {
+      await fetch(`${API_BASE_URL}/v1/health`, { signal: AbortSignal.timeout(90_000) });
+      lastWakeAt = Date.now();
+    } catch (e) {
+      console.warn('[EcoHealth] backend wake', e?.message || e);
+    } finally {
+      wakeInFlight = null;
+    }
+  })();
+  return wakeInFlight;
 }
 
 async function fetchAnalysis(payload) {
@@ -188,7 +233,7 @@ async function fetchAnalysis(payload) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(55_000),
+        signal: AbortSignal.timeout(payload.productImageBuffers?.length ? 90_000 : 45_000),
       });
       if (!res.ok) {
         const err = await res.text();
@@ -207,33 +252,46 @@ async function fetchAnalysis(payload) {
   throw lastErr;
 }
 
+async function clearCachedAsin(asin) {
+  if (!asin) return;
+  await chrome.storage.local.remove(`${CACHE_PREFIX}${asin}`);
+}
+
 /**
  * @param {import('../shared/types.js').ProductPayload} payload
  * @param {number | undefined} tabId
  */
 async function analyzeProduct(payload, tabId, forceRefresh = false) {
+  if (forceRefresh && payload?.asin) {
+    await clearCachedAsin(payload.asin);
+  }
   if (!forceRefresh) {
     const cached = await getCached(payload.asin);
     if (cached) {
+      console.info('[EcoHealth] extension cache hit for', payload.asin);
+      const cachedResult = { ...cached, _fromExtensionCache: true };
       if (tabId != null) {
-        await setTabAnalysis(tabId, { asin: payload.asin, result: cached, payload });
+        await setTabAnalysis(tabId, { asin: payload.asin, result: cachedResult, payload });
         try {
           chrome.tabs.sendMessage(tabId, {
             type: 'ANALYSIS_UPDATED',
             asin: payload.asin,
-            result: cached,
+            result: cachedResult,
           });
         } catch {
           // Content script may not be ready yet.
         }
       }
-      return cached;
+      return cachedResult;
     }
   }
 
-  const result = await fetchAnalysis(payload);
+  // Forward forceRefresh so the backend also bypasses its (short-lived) cache on
+  // a manual retry; otherwise it would return the same cached weak result.
+  const result = await fetchAnalysis(forceRefresh ? { ...payload, forceRefresh: true } : payload);
   result.asin = payload.asin;
   result.title = result.title || payload.title;
+  delete result._fromExtensionCache;
   const cacheable =
     result.enrichment?.nutritionSource === 'label_ocr' ||
     result.enrichment?.nutritionSource === 'open_food_facts' ||
@@ -331,10 +389,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'PANEL_NO_DATA') {
     (async () => {
-      await closeSidePanel(panelTabId, panelWindowId);
-      panelTabId = null;
-      panelWindowId = null;
+      const { tabId: ownerTabId, windowId: ownerWindowId } = await getPanelContext();
+      await closeSidePanel(ownerTabId, ownerWindowId);
+      await clearPanelContext();
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message.type === 'GET_PANEL_CONTEXT') {
+    (async () => {
+      const ctx = await getPanelContext();
+      sendResponse({ ok: true, ...ctx });
     })();
     return true;
   }
@@ -348,6 +414,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const data = await getTabAnalysis(tabId);
       sendResponse({ ok: true, ...data });
+    })();
+    return true;
+  }
+
+  if (message.type === 'REFRESH_ANALYSIS') {
+    const tabId = message.tabId;
+    (async () => {
+      if (tabId == null) {
+        sendResponse({ ok: false, error: 'No tab id' });
+        return;
+      }
+      const data = await getTabAnalysis(tabId);
+      const asin = data?.asin || data?.payload?.asin || data?.result?.asin;
+      if (asin) await clearCachedAsin(asin);
+      try {
+        await chrome.tabs.sendMessage(tabId, { type: 'FORCE_REFRESH_ANALYSIS' });
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({
+          ok: false,
+          error:
+            'Could not reach the product page. Make sure an Amazon India product tab is active, then try again.',
+        });
+      }
     })();
     return true;
   }

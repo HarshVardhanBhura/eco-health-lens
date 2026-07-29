@@ -8,6 +8,8 @@ import {
   hasPackLabelSection,
   isConfidentLabelNutrition,
   sanitizeNutritionPer100g,
+  hasCoreNutritionForScore,
+  isRealNutriscoreGrade,
 } from '../scoring/nutritionParse.js';
 import { sanitizeIngredientsText } from '../scoring/ingredients.js';
 import { extractFromProductImages } from './imageOcr.js';
@@ -66,14 +68,38 @@ export async function mergeProductData(page, offProduct, imageData = null) {
     salt_g: n.salt_100g ?? n.salt,
     energy_kcal: n['energy-kcal_100g'] ?? n['energy-kcal'],
   };
-
-  const hasOffNutrients = Object.values(offNutrition).some((v) => v != null && v !== '100g');
-  if (hasOffNutrients) {
-    merged.nutrition = { ...(merged.nutrition || {}), ...pickDefined(offNutrition) };
+  if (n.sodium_100g != null) {
+    // OFF stores sodium in grams; our scorer uses salt_g preferentially.
+    offNutrition.salt_g = offNutrition.salt_g ?? n.sodium_100g * 2.5;
   }
 
-  if (offProduct.nutriscore_grade) merged.nutriscore_grade = offProduct.nutriscore_grade;
-  if (offProduct.ecoscore_grade) merged.ecoscore_grade = offProduct.ecoscore_grade;
+  const offDefined = pickDefined(offNutrition);
+  const hasOffNutrients = Object.keys(offDefined).some((k) => k !== 'per');
+  const offHasCore = hasCoreNutritionForScore(offDefined);
+  const existingHasCore = hasCoreNutritionForScore(merged.nutrition);
+
+  if (hasOffNutrients) {
+    if (!offHasCore && existingHasCore) {
+      // Sparse OFF stub must not overwrite a fuller pack-label OCR read.
+      merged.nutrition = { ...offDefined, ...merged.nutrition };
+      merged.offNutritionSparse = true;
+    } else if (!offHasCore) {
+      merged.nutrition = { ...(merged.nutrition || {}), ...offDefined };
+      merged.offNutritionSparse = true;
+    } else {
+      merged.nutrition = { ...(merged.nutrition || {}), ...offDefined };
+    }
+  } else {
+    merged.offNutritionSparse = true;
+  }
+
+  const grade = offProduct.nutriscore_grade || offProduct.nutrition_grades;
+  if (isRealNutriscoreGrade(grade)) {
+    merged.nutriscore_grade = String(grade).toLowerCase().trim();
+  }
+  if (isRealNutriscoreGrade(offProduct.ecoscore_grade)) {
+    merged.ecoscore_grade = String(offProduct.ecoscore_grade).toLowerCase().trim();
+  }
   if (offProduct.nova_group != null) merged.nova_group = offProduct.nova_group;
   if (offProduct.product_name && !merged.title) merged.title = offProduct.product_name;
 
@@ -124,14 +150,21 @@ function applyImageExtraction(merged, sources, imageData) {
   }
 
   const ocrIngredients = sanitizeIngredientsText(imageData.ingredientsText || '');
+  const ocrHasMacros =
+    /palm|oil|seasoning|refined|sugar|salt|spice|flour|grits|potato/i.test(ocrIngredients);
   if (ocrIngredients.length > 20) {
     const pageLen = merged.ingredientsText?.length || 0;
+    const pageStub =
+      pageLen < 80 &&
+      !/palm|oil|seasoning|refined|sugar|salt|spice/i.test(merged.ingredientsText || '');
     const pageHasBoilerplate = /legal disclaimer|warnings?\b|directions before/i.test(
       merged.ingredientsText || ''
     );
     if (
       ocrIngredients.length > pageLen ||
       pageHasBoilerplate ||
+      pageStub ||
+      (ocrHasMacros && ocrIngredients.length >= pageLen) ||
       !merged.ingredientsText
     ) {
       merged.ingredientsText = ocrIngredients;
@@ -203,23 +236,17 @@ function shouldSkipIngredientInference(merged, imageData) {
 }
 
 function applyIngredientInference(merged, sources, imageData = null, page = null) {
+  // Keep real label/OFF nutrition when we actually read it.
   if (shouldSkipIngredientInference(merged, imageData)) return;
-  // Pack photos were uploaded — never substitute macro guesses if label OCR did not succeed.
-  if (
-    (page?.productImageBuffers?.length || page?.productImages?.length) &&
-    !hasLabelNutrition(merged.nutrition)
-  ) {
-    return;
-  }
-  // Pack OCR was attempted but no official label table — do not substitute guesses.
-  if (imageData?.ocrAttempted && !hasLabelNutrition(merged.nutrition)) {
-    return;
-  }
-  if (imageData?.sources?.includes('product_image_ocr') && !hasLabelNutrition(merged.nutrition)) {
-    return;
-  }
   if (!merged.ingredientsText) return;
+
+  // Only infer from a RICH ingredient list (has percentages or sugar/cocoa-type
+  // detail). When that's present we produce a clearly-labelled estimate even if
+  // pack photos were uploaded and label OCR failed — far more useful than an
+  // "insufficient data" dead end. `inferNutritionFromIngredients` itself returns
+  // null for cases where guessing would be bogus (e.g. plain chips w/o %).
   if (!hasRichIngredientList(merged.ingredientsText)) return;
+
   const inferred = inferNutritionFromIngredients(merged.ingredientsText, merged.packWeightG);
   if (!inferred) return;
   merged.nutrition = inferred;

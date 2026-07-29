@@ -31,7 +31,7 @@ export function buildEcoScore(merged) {
 
   const rationale = [
     {
-      text: 'Based on material/ingredient composition only — not product marketing or eco labels.',
+      text: 'Based on material/ingredient composition only — not product marketing or eco labels. 100 = best materials in our model (e.g. organic cotton / hemp).',
       type: 'neutral',
     },
     ...materialResult.rationale,

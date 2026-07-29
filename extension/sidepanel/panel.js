@@ -130,6 +130,7 @@ function openGradePopover(anchor, type, grade, productRationale, onSeeWhy) {
 function hideAllSections() {
   $('loading')?.classList.add('hidden');
   $('error')?.classList.add('hidden');
+  $('low-confidence')?.classList.add('hidden');
   $('health-section')?.classList.add('hidden');
   $('eco-section')?.classList.add('hidden');
   $('ingredients-section')?.classList.add('hidden');
@@ -476,9 +477,11 @@ function render(result) {
   if (result.health) {
     $('health-section').classList.remove('hidden');
     const insufficient = Boolean(result.health.insufficientData);
+    const estimated = Boolean(result.health.estimated || result.estimated) && !insufficient;
     const healthTotal = $('health-total');
     healthTotal.textContent = insufficient ? '—' : String(result.health.total);
     healthTotal.classList.toggle('score-na', insufficient);
+    healthTotal.classList.toggle('score-estimated', estimated);
 
     const labelEl = $('health-score-label');
     const hintEl = $('health-variant-hint');
@@ -500,13 +503,35 @@ function render(result) {
         };
       }
     } else {
+      const isProduce = Boolean(result.health.isFreshProduce);
+      const portionText = result.health.portionGuidance?.text;
       if (labelEl) {
-        labelEl.textContent = insufficient ? 'Health score unavailable' : 'Health score';
+        labelEl.textContent = insufficient
+          ? 'Health score unavailable'
+          : isProduce
+            ? 'Health score (fresh produce)'
+            : estimated
+              ? 'Health score (estimated)'
+              : 'Health score';
       }
+      if (hintEl) hintEl.classList.toggle('portion-note', isProduce && Boolean(portionText));
       if (insufficient && hintEl) {
         hintEl.classList.remove('hidden');
-        hintEl.textContent =
-          'Not enough nutrition or ingredient data for a reliable score on this listing.';
+        hintEl.textContent = result.enrichment?.offNutritionSparse
+          ? 'Open Food Facts matched this barcode, but the record is incomplete — not enough nutrients for a comparable score.'
+          : 'Not enough nutrition or ingredient data for a reliable score on this listing.';
+      } else if (isProduce && portionText && hintEl) {
+        hintEl.classList.remove('hidden');
+        hintEl.textContent = portionText;
+      } else if (estimated && hintEl) {
+        hintEl.classList.remove('hidden');
+        const wholeFood =
+          result.enrichment?.nutritionSource === 'whole_food_db' ||
+          (result.enrichment?.nutritionSource === 'usda' &&
+            /typical values for/i.test(result.message || ''));
+        hintEl.textContent = wholeFood
+          ? 'Typical values for this whole food (reference data) — not this pack’s nutrition label. Treat as approximate.'
+          : 'Estimated from the ingredient list (no official nutrition table found) — treat as approximate.';
       } else {
         hintEl?.classList.add('hidden');
       }
@@ -585,25 +610,96 @@ function showError(msg) {
   err.textContent = msg;
 }
 
+/** @type {number | null} */
+let activePanelTabId = null;
+
+function setRefreshBusy(busy) {
+  const btn = $('refresh-analysis');
+  if (!btn) return;
+  btn.disabled = busy;
+  btn.textContent = busy ? 'Refreshing…' : 'Refresh';
+}
+
+function showRefreshing() {
+  hideAllSections();
+  closeGradePopover();
+  const conf = $('confidence');
+  if (conf) {
+    conf.textContent = 'Re-analyzing from scratch (cache bypassed)…';
+    conf.className = 'confidence';
+  }
+  const loading = $('loading');
+  if (loading) {
+    loading.classList.remove('hidden');
+    loading.textContent = 'Refreshing — reading pack images again…';
+  }
+}
+
+function requestFreshAnalysis(tabId) {
+  if (tabId == null) {
+    showError('No active product tab.');
+    return;
+  }
+  setRefreshBusy(true);
+  showRefreshing();
+  chrome.runtime.sendMessage({ type: 'REFRESH_ANALYSIS', tabId }, (response) => {
+    if (chrome.runtime.lastError) {
+      setRefreshBusy(false);
+      showError(chrome.runtime.lastError.message || 'Refresh failed.');
+      return;
+    }
+    if (!response?.ok) {
+      setRefreshBusy(false);
+      showError(response?.error || 'Refresh failed.');
+      return;
+    }
+    // Result arrives via session storage when analysis finishes.
+  });
+}
+
 function loadForTab(tabId) {
+  activePanelTabId = tabId;
   chrome.runtime.sendMessage({ type: 'GET_LAST_ANALYSIS', tabId }, (response) => {
     if (chrome.runtime.lastError) {
       showError('Could not load analysis. Open an Amazon India product page first.');
       return;
     }
     if (!response?.result) {
-      $('loading').classList.remove('hidden');
+      $('loading')?.classList.remove('hidden');
       $('loading').textContent =
         'No analysis on this tab. Open an Amazon India product page and wait for the badge.';
       chrome.runtime.sendMessage({ type: 'PANEL_NO_DATA' }).catch(() => {});
       return;
     }
     chrome.runtime.sendMessage({ type: 'PANEL_CLAIM_TAB', tabId }).catch(() => {});
+    setRefreshBusy(false);
     render(response.result);
   });
 }
 
+async function resolveOwnerTabId() {
+  const ctx = await chrome.storage.session.get('panelContext');
+  const fromSession = ctx.panelContext?.tabId;
+  if (fromSession != null) return fromSession;
+
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type: 'GET_PANEL_CONTEXT' }, (response) => {
+      if (chrome.runtime.lastError) {
+        resolve(null);
+        return;
+      }
+      resolve(response?.tabId ?? null);
+    });
+  });
+}
+
 async function load() {
+  const ownerTabId = await resolveOwnerTabId();
+  if (ownerTabId != null) {
+    loadForTab(ownerTabId);
+    return;
+  }
+
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   const tabId = tabs[0]?.id;
   if (tabId == null) {
@@ -613,7 +709,30 @@ async function load() {
   loadForTab(tabId);
 }
 
+/** Close panel when the user switches to a different tab in this window. */
+function initTabSwitchGuard() {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    if (activePanelTabId == null) return;
+    if (activeInfo.tabId === activePanelTabId) return;
+    window.close();
+  });
+}
+
+function initRefreshButton() {
+  $('refresh-analysis')?.addEventListener('click', () => {
+    if (activePanelTabId == null) {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        requestFreshAnalysis(tabs[0]?.id);
+      });
+      return;
+    }
+    requestFreshAnalysis(activePanelTabId);
+  });
+}
+
 initGradePopover();
+initRefreshButton();
+initTabSwitchGuard();
 load();
 
 chrome.runtime.onMessage.addListener((message) => {
@@ -623,13 +742,10 @@ chrome.runtime.onMessage.addListener((message) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'session') return;
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const tabId = tabs[0]?.id;
-    if (tabId == null) return;
-    const key = `tabAnalysis:${tabId}`;
-    if (changes[key]?.newValue?.result) {
-      render(changes[key].newValue.result);
-    }
-  });
+  if (area !== 'session' || activePanelTabId == null) return;
+  const key = `tabAnalysis:${activePanelTabId}`;
+  if (changes[key]?.newValue?.result) {
+    setRefreshBusy(false);
+    render(changes[key].newValue.result);
+  }
 });

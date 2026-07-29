@@ -11,18 +11,20 @@ const OFF_BASE = 'https://world.openfoodfacts.org/api/v2/product';
  * @param {string[]} barcodes
  */
 export async function fetchFirstByBarcodes(barcodes) {
-  const unique = [...new Set((barcodes || []).filter((b) => /^\d{8,14}$/.test(b)))]
-    .sort((a, b) => {
-      const aValid = a.length === 13 && isValidEan13(a);
-      const bValid = b.length === 13 && isValidEan13(b);
-      if (aValid && !bValid) return -1;
-      if (bValid && !aValid) return 1;
-      if (a.startsWith('890') && !b.startsWith('890')) return -1;
-      if (b.startsWith('890') && !a.startsWith('890')) return 1;
-      if (a.length === 13 && b.length !== 13) return -1;
-      if (b.length === 13 && a.length !== 13) return 1;
-      return b.length - a.length;
-    });
+  const input = (barcodes || []).filter((b) => /^\d{8,14}$/.test(b));
+  const order = new Map(input.map((b, i) => [b, i]));
+  const unique = [...new Set(input)].sort((a, b) => {
+    const aValid = a.length === 13 && isValidEan13(a);
+    const bValid = b.length === 13 && isValidEan13(b);
+    if (aValid && !bValid) return -1;
+    if (bValid && !aValid) return 1;
+    if (a.startsWith('890') && !b.startsWith('890')) return -1;
+    if (b.startsWith('890') && !a.startsWith('890')) return 1;
+    if (a.length === 13 && b.length !== 13) return -1;
+    if (b.length === 13 && a.length !== 13) return 1;
+    // Preserve caller order (pack EANs are prepended before page text).
+    return (order.get(a) ?? 0) - (order.get(b) ?? 0);
+  });
   for (const barcode of unique) {
     const product = await fetchByBarcode(barcode);
     if (product) return { product, barcode };

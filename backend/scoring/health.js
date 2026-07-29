@@ -1,4 +1,5 @@
 import { isConfidentLabelNutrition, sanitizeNutritionPer100g } from './nutritionParse.js';
+import { buildPortionGuidance } from './produce.js';
 
 const DAILY_REF = {
   protein_g: 50,
@@ -10,7 +11,16 @@ const DAILY_REF = {
   saturated_fat_g: 20,
 };
 
-const NUTRISCORE_MAP = { a: 95, b: 80, c: 65, d: 45, e: 25 };
+const NUTRISCORE_MAP = { a: 100, b: 82, c: 62, d: 42, e: 22 };
+
+/**
+ * Maps a 0-100 health total to a letter grade. Single source of truth — reused
+ * by variant cards so every grade in the UI is computed the same way.
+ * @param {number} total
+ */
+export function gradeFromTotal(total) {
+  return total >= 85 ? 'A' : total >= 70 ? 'B' : total >= 55 ? 'C' : total >= 40 ? 'D' : 'E';
+}
 
 /**
  * @param {number} value
@@ -29,12 +39,14 @@ function refPercent(value, ref, direction) {
  * @param {'higher_better' | 'lower_better'} direction
  */
 function macroStatus(pct, direction) {
-  if (!pct) return 'neutral';
   if (direction === 'higher_better') {
+    if (!pct) return 'neutral';
     if (pct >= 15 && pct <= 40) return 'good';
     if (pct > 50) return 'warn';
     return 'neutral';
   }
+  // Lower-is-better (energy, carbs, fat, sugar, salt): a near-zero amount is the
+  // best case, so it must score 'good' — never short-circuit zero to 'neutral'.
   if (pct <= 10) return 'good';
   if (pct <= 25) return 'warn';
   return 'bad';
@@ -46,7 +58,7 @@ function macroStatus(pct, direction) {
 export function scoreMacros(nutrition) {
   const safe = sanitizeNutritionPer100g(nutrition);
   if (!safe || Object.keys(safe).length <= 1) {
-    return { score: 50, items: [] };
+    return { score: 50, items: [], present: false };
   }
   nutrition = safe;
 
@@ -72,6 +84,8 @@ export function scoreMacros(nutrition) {
     const status = macroStatus(pct, d.dir);
     items.push({
       name: d.name,
+      key: d.key,
+      dir: d.dir,
       value: Number(value),
       unit: d.unit || 'g',
       value_g: d.unit === 'g' ? Number(value) : undefined,
@@ -81,21 +95,23 @@ export function scoreMacros(nutrition) {
 
     let part = 50;
     if (d.dir === 'higher_better') {
-      part = status === 'good' ? 85 : status === 'warn' ? 55 : 65;
+      // Dense protein/fiber (status "warn" = high % of daily ref per 100g) is
+      // desirable — never penalize it like sugar/salt.
+      part = status === 'good' ? 100 : status === 'warn' ? 95 : 70;
     } else {
-      part = status === 'good' ? 85 : status === 'warn' ? 55 : 35;
+      part = status === 'good' ? 100 : status === 'warn' ? 55 : 30;
     }
     if (d.key === 'sugar_g' && value != null) {
-      if (value >= 42) part = 28;
-      else if (value >= 36) part = 38;
-      else if (value < 28) part = Math.max(part, 72);
+      if (value >= 42) part = 25;
+      else if (value >= 36) part = 40;
+      else if (value < 28) part = Math.max(part, 70);
     }
     total += part;
     count++;
   }
 
   const score = count ? Math.round(total / count) : 50;
-  return { score, items };
+  return { score, items, present: count > 0 };
 }
 
 /**
@@ -104,25 +120,29 @@ export function scoreMacros(nutrition) {
 export function scoreProcessing(merged) {
   const nova = merged.nova_group;
   if (nova != null) {
-    const map = { 1: 95, 2: 80, 3: 55, 4: 30 };
-    return { score: map[nova] ?? 50, nova };
+    const map = { 1: 100, 2: 82, 3: 55, 4: 25 };
+    return { score: map[nova] ?? 50, nova, present: true };
   }
 
   const text = (merged.ingredientsText || '').toLowerCase();
-  if (!text) return { score: 50 };
+  if (!text) return { score: 50, present: false };
   let score = 70;
   if (/refined|hydrogenated|instant|artificial|emulsifier/.test(text)) score -= 25;
   if (/whole grain|whole wheat|wholegrain|wholemeal/.test(text)) score += 10;
-  return { score: Math.max(20, Math.min(95, score)) };
+  return { score: Math.max(20, Math.min(95, score)), present: true };
 }
 
 /**
  * @param {string} grade
  */
 export function scoreNutriscore(grade) {
-  if (!grade) return { score: 50 };
-  const g = grade.toLowerCase().charAt(0);
-  return { score: NUTRISCORE_MAP[g] ?? 50, grade: g.toUpperCase() };
+  // Only real A–E grades count. OFF uses "unknown" / "not-applicable" as
+  // placeholders — treating those as present (score 50, grade "U") skewed
+  // sparse barcode stubs into lookalike final ratings.
+  if (!grade || typeof grade !== 'string') return { score: 50, present: false };
+  const g = grade.toLowerCase().trim();
+  if (!/^[a-e]$/.test(g)) return { score: 50, present: false };
+  return { score: NUTRISCORE_MAP[g] ?? 50, grade: g.toUpperCase(), present: true };
 }
 
 /**
@@ -136,9 +156,21 @@ export function buildHealthRationale(merged, additiveResult, components) {
   const rationale = [];
 
   if (merged.offEnriched) {
+    if (merged.offNutritionSparse) {
+      rationale.push({
+        type: 'neutral',
+        text: 'Open Food Facts matched this barcode, but the database record is incomplete — a comparable health rating needs a fuller nutrition table.',
+      });
+    } else {
+      rationale.push({
+        type: 'positive',
+        text: 'Nutrition data from Open Food Facts (matched by product barcode).',
+      });
+    }
+  } else if (merged.isWholeFoodReference) {
     rationale.push({
-      type: 'positive',
-      text: 'Nutrition data from Open Food Facts (matched by product barcode).',
+      type: 'neutral',
+      text: `Nutrition is typical for ${merged.wholeFoodName || 'this whole food'} (reference values) — not from this pack’s nutrition label.`,
     });
   } else if (merged.nutritionInferred) {
     rationale.push({
@@ -161,8 +193,14 @@ export function buildHealthRationale(merged, additiveResult, components) {
   }
 
   const macroItems = components.macros?.items || [];
+  // Protein/fiber are higher-is-better: a high % of daily ref per 100g is density,
+  // not a junk-food concern — never list them as red "Elevated …" bullets.
   const concerns = macroItems
-    .filter((i) => i.status === 'bad' || i.status === 'warn')
+    .filter(
+      (i) =>
+        i.dir !== 'higher_better' &&
+        (i.status === 'bad' || i.status === 'warn')
+    )
     .sort((a, b) => (b.refPercent || 0) - (a.refPercent || 0));
 
   for (const item of concerns.slice(0, 2)) {
@@ -180,6 +218,19 @@ export function buildHealthRationale(merged, additiveResult, components) {
         text: `Elevated ${label}${val}`,
       });
     }
+  }
+
+  const denseHigherBetter = macroItems
+    .filter((i) => i.dir === 'higher_better' && i.status === 'warn')
+    .sort((a, b) => (b.refPercent || 0) - (a.refPercent || 0));
+  for (const item of denseHigherBetter.slice(0, 1)) {
+    const val =
+      item.value != null ? ` (${item.value}${item.unit || 'g'} per 100g)` : '';
+    const label = item.name.replace(/\s*\(est\.\)/i, '').toLowerCase();
+    rationale.push({
+      type: 'positive',
+      text: `High ${label}${val}`,
+    });
   }
 
   const positives = macroItems.filter((i) => i.status === 'good').slice(0, 1);
@@ -265,26 +316,64 @@ export function buildHealthScore(merged, additiveResult) {
   }
   const processing = scoreProcessing(merged);
   const nutriscore = scoreNutriscore(merged.nutriscore_grade);
-  const additives = { score: additiveResult.score, flags: additiveResult.flags };
+  // Additives are only a real signal when we actually have an ingredient list to
+  // evaluate; with no list, "no additives found" is absence of data, not a clean bill.
+  const additivesPresent = !!(merged.ingredientsText && merged.ingredientsText.trim());
+  const additives = {
+    score: additiveResult.score,
+    flags: additiveResult.flags,
+    present: additivesPresent,
+  };
 
   const components = { macros, processing, additives, nutriscore };
 
-  const total = Math.round(
-    macros.score * 0.35 +
-      processing.score * 0.2 +
-      additives.score * 0.25 +
-      nutriscore.score * 0.2
-  );
+  // Blend only the components that have real underlying data, renormalizing the
+  // weights over those present. A missing signal (e.g. no Nutri-Score on fresh
+  // produce) is dropped instead of dragging the score toward a phantom 50.
+  const WEIGHTS = { macros: 0.35, processing: 0.2, additives: 0.25, nutriscore: 0.2 };
+  let weighted = 0;
+  let weightSum = 0;
+  for (const key of Object.keys(WEIGHTS)) {
+    if (!components[key]?.present) continue;
+    weighted += components[key].score * WEIGHTS[key];
+    weightSum += WEIGHTS[key];
+  }
+  let total = weightSum > 0 ? Math.round(weighted / weightSum) : 50;
 
-  const grade =
-    total >= 80 ? 'A' : total >= 65 ? 'B' : total >= 50 ? 'C' : total >= 35 ? 'D' : 'E';
+  // Fresh whole produce is minimally processed and additive-free, so its quality
+  // is high regardless of natural sugar/fat. Guarantee at least a B and move
+  // "how much to eat" into a separate portion note rather than the quality score.
+  if (merged.isFreshProduce) total = Math.max(total, 72);
+
+  const grade = gradeFromTotal(total);
 
   const rationale = buildHealthRationale(merged, additiveResult, components);
 
-  return {
+  /** @type {{ total: number, grade: string, rationale: object[], components: object, portionGuidance?: object, isFreshProduce?: boolean }} */
+  const result = {
     total: Math.max(0, Math.min(100, total)),
     grade,
     rationale,
     components,
   };
+
+  if (merged.isFreshProduce) {
+    result.isFreshProduce = true;
+    result.portionGuidance = buildPortionGuidance(
+      merged.nutrition,
+      merged.servingG,
+      merged.produceName,
+      merged.produceType
+    );
+    rationale.unshift({
+      type: 'positive',
+      text: 'Fresh whole produce — minimally processed, no additives.',
+    });
+    if (result.portionGuidance?.text) {
+      rationale.push({ type: 'neutral', text: result.portionGuidance.text });
+    }
+    result.rationale = rationale.slice(0, 6);
+  }
+
+  return result;
 }

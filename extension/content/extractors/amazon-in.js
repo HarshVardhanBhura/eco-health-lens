@@ -37,9 +37,13 @@ function extractTitle(selectors) {
 
 /** @param {Record<string, string[]>} selectors */
 function extractCategory(selectors) {
-  const el = queryFirst(selectors.breadcrumbs || ['#wayfinding-breadcrumbs_feature_div']);
-  if (!el) return '';
-  return normalizeText(el.textContent);
+  const root = queryFirst(selectors.breadcrumbs || ['#wayfinding-breadcrumbs_feature_div']);
+  if (!root) return '';
+  const links = [...root.querySelectorAll('a')]
+    .map((a) => normalizeText(a.textContent))
+    .filter((t) => t && t.length < 80 && !/^back to/i.test(t));
+  if (links.length) return links.join(' > ');
+  return normalizeText(root.textContent);
 }
 
 /**

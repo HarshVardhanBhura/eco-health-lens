@@ -3,6 +3,8 @@ node_modules/
 backend/data/cache.db
 backend/data/cache.db-*
 backend/data/cache.json
+backend/data/tmp-*/
 .DS_Store
 *.log
 .env
+ecohealth-lens-*.zip
