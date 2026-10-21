@@ -34,8 +34,14 @@ function overDeadline(deadline) {
  * @param {number | null} [deadline]
  */
 export async function recognizeRaced(worker, buffer, deadline = null) {
+  // Memoized passes (see ocrMemo.js) come back at once, without Tesseract.
+  const memoized = worker.lookup?.(buffer);
+  if (memoized) return memoized;
   const remaining = deadline != null ? deadline - Date.now() : null;
   if (remaining != null && remaining <= 0) throw new OcrTimeoutError('ocr-budget');
+  // A lazily created engine starts on the first miss; do that before the timer
+  // so its start-up time isn't charged to this pass.
+  await worker.ready?.();
   if (remaining == null) return worker.recognize(buffer);
   let timer;
   try {

@@ -23,6 +23,7 @@ import {
   OcrTimeoutError,
 } from './labelOcr.js';
 import { looksLightOnDark } from './labelPreprocess.js';
+import { createMemoizedOcrWorker } from './ocrMemo.js';
 
 const NUTRITION_ALT_RE =
   /nutrition|ingredient|label|facts|back\s*of|pack|barcode|composition|allergen|per\s*100/i;
@@ -569,7 +570,7 @@ export async function extractFromProductImages(images, options = {}) {
 
   let worker;
   try {
-    worker = await createWorker('eng');
+    worker = createMemoizedOcrWorker(() => createWorker('eng'));
     await worker.setParameters({ tessedit_pageseg_mode: '6' });
 
     const state = {
@@ -995,6 +996,10 @@ export async function extractFromProductImages(images, options = {}) {
     return extractFromImageAltsOnly(ranked);
   } finally {
     if (worker) {
+      const { hits, misses } = worker.memoStats();
+      if (hits + misses) {
+        console.info(`[EcoHealth] OCR passes: ${hits} from memo, ${misses} run`);
+      }
       try {
         await worker.terminate();
       } catch {

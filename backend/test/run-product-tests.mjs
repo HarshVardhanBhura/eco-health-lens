@@ -20,9 +20,12 @@ import {
 import { scoreAdditives } from '../scoring/ingredients.js';
 import { buildMultiVariantAnalysis } from '../scoring/variants.js';
 import {
+  OcrTimeoutError,
+  recognizeRaced,
   scoreLabelOcrText,
   selectBestLabelCandidate,
 } from '../services/labelOcr.js';
+import { createMemoizedOcrWorker, createOcrMemo } from '../services/ocrMemo.js';
 import { mergeProductData } from '../services/merge.js';
 import { isAllowedImageUrl } from '../services/imageOcr.js';
 import { cacheKey } from '../services/cache.js';
@@ -333,6 +336,103 @@ async function runOcrLimiterTests() {
   expect('failed job frees its slot', (await failing.run(async () => 'ok')) === 'ok');
 }
 
+/** OCR passes are reused by image pixels + settings only, and never stale or mismatched. */
+async function runOcrMemoTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`OCR memo — ${label}`);
+    }
+  };
+  // Fake engine: echoes the image bytes and the page-seg mode it ran with.
+  let started = 0;
+  let passes = 0;
+  const engine = async () => {
+    started++;
+    let params = {};
+    return {
+      async setParameters(p) {
+        params = { ...params, ...p };
+      },
+      async recognize(buffer) {
+        passes++;
+        return { data: { text: `${buffer}|psm${params.tessedit_pageseg_mode}`, lines: [] } };
+      },
+      async terminate() {},
+    };
+  };
+  const memo = createOcrMemo();
+  const image = Buffer.from('image-A');
+
+  const first = createMemoizedOcrWorker(engine, memo);
+  await first.setParameters({ tessedit_pageseg_mode: '6' });
+  const psm6 = await first.recognize(image);
+  await first.setParameters({ tessedit_pageseg_mode: '4' });
+  const psm4 = await first.recognize(image);
+  await first.terminate();
+  expect(
+    'each pass runs with the settings current when requested',
+    psm6.data.text === 'image-A|psm6' && psm4.data.text === 'image-A|psm4'
+  );
+
+  // A later request with the same image is answered without starting the engine.
+  const second = createMemoizedOcrWorker(engine, memo);
+  await second.setParameters({ tessedit_pageseg_mode: '6' });
+  const again = await second.recognize(image);
+  expect('repeat image served from memo', again.data.text === 'image-A|psm6' && passes === 2);
+  expect('engine not started when every pass is memoized', started === 1);
+  expect('different pixels are a miss', second.lookup(Buffer.from('image-B')) === undefined);
+  const late = await recognizeRaced(second, image, Date.now() - 1).catch((e) => e);
+  expect('memoized pass returns even past the deadline', late?.data?.text === 'image-A|psm6');
+  const lateMiss = await recognizeRaced(second, Buffer.from('image-C'), Date.now() - 1).catch((e) => e);
+  expect(
+    'miss past the deadline times out without starting the engine',
+    lateMiss instanceof OcrTimeoutError && started === 1
+  );
+  await second.terminate();
+
+  // A pass that times out keeps running; it must be stored under the settings
+  // it ran with, even though the caller has moved on to other settings.
+  const slowEngine = async () => {
+    let params = {};
+    return {
+      async setParameters(p) {
+        params = { ...params, ...p };
+      },
+      async recognize(buffer) {
+        const psm = params.tessedit_pageseg_mode;
+        await new Promise((r) => setTimeout(r, 30));
+        return { data: { text: `${buffer}|psm${psm}`, lines: [] } };
+      },
+      async terminate() {},
+    };
+  };
+  const slow = createMemoizedOcrWorker(slowEngine, createOcrMemo());
+  const label = Buffer.from('image-D');
+  await slow.setParameters({ tessedit_pageseg_mode: '6' });
+  const abandoned = await recognizeRaced(slow, label, Date.now() + 5).catch((e) => e);
+  await slow.setParameters({ tessedit_pageseg_mode: '4' });
+  const next = await slow.recognize(label);
+  await slow.setParameters({ tessedit_pageseg_mode: '6' });
+  const stored = slow.lookup(label);
+  expect(
+    'timed-out pass is stored under the settings it ran with',
+    abandoned instanceof OcrTimeoutError &&
+      next.data.text === 'image-D|psm4' &&
+      stored?.data?.text === 'image-D|psm6'
+  );
+  await slow.terminate();
+
+  // Size budget evicts least-recently-used entries.
+  const small = createOcrMemo({ budgetChars: 400 });
+  for (let i = 0; i < 20; i++) small.set(`k${i}`, { data: { text: 'x'.repeat(40) } });
+  expect(
+    'LRU stays within its budget',
+    small.stats().weight <= 400 && small.get('k19') !== undefined && small.get('k0') === undefined
+  );
+}
+
 async function runCompositionMergeTest() {
   const { merged } = await mergeProductData(
     {
@@ -461,6 +561,7 @@ runImageHostAllowlistTests();
 runCacheKeyTests();
 runCorsPolicyTests();
 await runOcrLimiterTests();
+await runOcrMemoTests();
 await runCompositionMergeTest();
 
 for (const file of files) {

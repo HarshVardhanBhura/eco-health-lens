@@ -1,12 +1,23 @@
 import { extractBarcodeFromText, isValidEan13 } from '../scoring/nutritionParse.js';
+import { createMemoizedOcrWorker, memoKey, ocrMemo } from './ocrMemo.js';
+
+const ZXING_OPTIONS = {
+  tryHarder: true,
+  formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E'],
+  maxNumberOfSymbols: 2,
+};
 
 /**
  * Decode barcodes from an image buffer using zxing-wasm (real 1D decoder,
  * ~200 ms per image — far more reliable than digit OCR on bar patterns).
+ * Decodes are memoized by image bytes (see ocrMemo.js).
  * @param {Buffer} buffer
  * @returns {Promise<string[]>}
  */
 async function decodeBarcodesWithZxing(buffer) {
+  const key = memoKey('zxing', buffer, ZXING_OPTIONS);
+  const memoized = ocrMemo.get(key);
+  if (memoized) return [...memoized];
   let readBarcodes;
   try {
     ({ readBarcodes } = await import('zxing-wasm/reader'));
@@ -14,14 +25,12 @@ async function decodeBarcodesWithZxing(buffer) {
     return [];
   }
   try {
-    const results = await readBarcodes(new Blob([buffer]), {
-      tryHarder: true,
-      formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E'],
-      maxNumberOfSymbols: 2,
-    });
-    return (results || [])
+    const results = await readBarcodes(new Blob([buffer]), ZXING_OPTIONS);
+    const codes = (results || [])
       .filter((r) => r?.isValid && /^\d{8,13}$/.test(r.text || ''))
       .map((r) => r.text);
+    ocrMemo.set(key, codes);
+    return codes;
   } catch {
     return [];
   }
@@ -122,7 +131,7 @@ export async function extractBarcodesFromBuffers(imageBuffers, options = {}) {
     if (createWorker) {
       let worker;
       try {
-        worker = await createWorker('eng');
+        worker = createMemoizedOcrWorker(() => createWorker('eng'));
         await worker.setParameters({
           tessedit_pageseg_mode: '6',
           tessedit_char_whitelist: '0123456789',

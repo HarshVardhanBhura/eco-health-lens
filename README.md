@@ -81,6 +81,12 @@ The backend cache is keyed on the full request content (page data and images; th
 ignored), so a stored result is only reused for an identical request — never served to a
 client that sent different data.
 
+Pack-image reads are also memoized in memory, per Tesseract / zxing pass, by a hash of the exact
+pixels that pass reads plus the engine settings (`backend/services/ocrMemo.js`). A product image
+already read for one user is reused for the next without running Tesseract again, and client
+page text never enters that key. The memo (~16 MB, least-recently-used eviction) resets when the
+server restarts.
+
 ### 2. Extension icons (once)
 
 ```powershell
