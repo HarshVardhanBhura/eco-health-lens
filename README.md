@@ -75,6 +75,9 @@ natural sugar) rather than penalising the score.
 | `OCR_CONCURRENCY` | `1` | Pack-image analyses (barcode decode + OCR) run at once; each holds a Tesseract worker (~100–200 MB). |
 | `OCR_MAX_QUEUE` | `2` | Image requests allowed to wait for a slot; beyond that the API returns `503` with `Retry-After`. |
 | `OCR_MAX_WAIT_MS` | `10000` | Longest wait for a slot before `503`. Time spent waiting comes out of that request's OCR budget (min 8 s). |
+| `OCR_TIME_SCALE` | from the container's CPU quota, else `1` | Stretches the per-pass OCR windows (tuned on one full core). On Render's free tier (0.1 CPU) the cgroup quota gives `10`; set it by hand where no quota is visible. |
+| `OCR_JOB_BUDGET_MS` | `60000 × OCR_TIME_SCALE`, max 240000 | OCR time a background deep-analysis job (`POST /v1/jobs`) may spend. |
+| `OCR_JOB_QUEUE` | `4` | Deep-analysis jobs allowed to wait for an OCR slot (each holds its pack images); beyond that `POST /v1/jobs` returns `503`. |
 | `MAX_BODY_BYTES` | `33554432` (32 MB) | Largest accepted request body; larger ones get `413`. |
 
 The backend cache is keyed on the full request content (page data and images; the page URL is
@@ -202,6 +205,24 @@ edit backend → npm test locally → commit → push main
 → check Actions (tests) + Render Events (deploy)
 ```
 
+## How scoring runs
+
+**Search and category pages.** Every product card gets a badge, so products can be compared
+without opening each one. When a card comes near the screen, the extension fetches its product
+page in the background (same origin, up to 4 at a time, stopping the download at the reviews) and
+scores the page text — ingredients, category, materials — through `POST /v1/analyze/batch`. No pack
+images are read here, so most food scores are estimates (marked ≈). The floating **Compare**
+button, or any badge, opens the side panel with every product on the page ranked by score.
+Scores are cached for 3 days, and a product already opened on its own page shows that (better)
+result instead. If Amazon answers a background load with a robot check, loading pauses for
+5 minutes.
+
+**Product pages.** The page-text score shows first (well under a second once the server is awake).
+The pack-label read (barcode → Open Food Facts, then OCR) runs as a background job
+(`POST /v1/jobs`, polled) with a much larger time budget than one HTTP request allows, so a slow
+server finishes reading instead of reporting "insufficient data". The badge upgrades when it
+finishes.
+
 ## Manual test matrix (Amazon India)
 
 | # | Scenario | Expected badge | Expected panel |
@@ -220,7 +241,10 @@ edit backend → npm test locally → commit → push main
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/v1/health` | Liveness |
-| POST | `/v1/analyze` | Product payload → `AnalysisResult` |
+| POST | `/v1/analyze` | Product payload → `AnalysisResult`, within one request (pack-image OCR is cut to fit the client's timeout) |
+| POST | `/v1/analyze/batch` | `{ items: [payload, …] }` (1–24) → `{ results: [{ asin, result \| error }] }` in input order. Page data only — no pack-image OCR — so a listing page's cards score in seconds. |
+| POST | `/v1/jobs` | Product payload → `202 { jobId, status }`. Runs the deep analysis (pack-image OCR, full budget) in the background; identical payloads share one job. |
+| GET | `/v1/jobs/:id` | `{ jobId, status: queued \| running \| done \| error, result?, error? }`. Finished jobs are kept 15 minutes. |
 
 ## Scoring (v1)
 
@@ -230,7 +254,11 @@ edit backend → npm test locally → commit → push main
 
 ## Known limitations
 
-- Amazon India only (`/dp/`, `/gp/product/`)
+- Amazon India only (`/dp/`, `/gp/product/`, and search / category listings)
+- Listing scores use page text only: Amazon rarely lists nutrition outside pack photos, so most
+  food scores on a listing are category or ingredient estimates (≈) until the product page is opened
+- Server-side Tesseract misreads many label photos (dark panels, small print); a label read can
+  finish and still find no table
 - DOM selectors may break when Amazon changes layout
 - Incomplete OFF coverage for Indian barcodes
 - Rule-based scores only (no LLM)

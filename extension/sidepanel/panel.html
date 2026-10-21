@@ -8,6 +8,7 @@
 </head>
 <body>
   <header class="panel-header">
+    <button type="button" id="back-to-compare" class="back-btn hidden">← All products on this page</button>
     <div class="panel-header-row">
       <h1 id="product-title">EcoHealth Lens</h1>
       <button
@@ -21,9 +22,14 @@
       </button>
     </div>
     <p id="confidence" class="confidence">—</p>
+    <button type="button" id="open-product" class="back-btn hidden">Open product page — reads the pack label →</button>
   </header>
 
   <main id="panel-main">
+    <section id="compare-section" class="compare-section hidden" aria-label="Products on this page, best score first">
+      <p id="compare-note" class="compare-note"></p>
+      <div id="compare-groups"></div>
+    </section>
     <section id="loading" class="state-block">Loading analysis…</section>
     <section id="error" class="state-block hidden"></section>
     <section id="low-confidence" class="state-block hidden warning"></section>

@@ -80,42 +80,44 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === 'POST' && url.pathname === '/v1/analyze') {
-    // A web page can send a text/plain POST with no CORS preflight; requiring
-    // JSON forces the preflight, which page origins fail.
-    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
-      sendJson(res, 415, { error: 'Content-Type must be application/json' });
-      return;
-    }
-    let payload;
-    try {
-      payload = JSON.parse((await readBody(req, MAX_BODY_BYTES)) || '{}');
-    } catch (e) {
-      if (e instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: 'Request body too large' }, { Connection: 'close' });
-      } else {
-        sendJson(res, 400, { error: 'Invalid JSON body' });
-      }
-      return;
-    }
-    if (!payload || typeof payload !== 'object') {
-      sendJson(res, 400, { error: 'Invalid body' });
-      return;
-    }
+  const jobMatch = /^\/v1\/jobs\/([0-9a-f-]{36})$/.exec(url.pathname);
+  if (req.method === 'GET' && jobMatch) {
+    const { getAnalysisJob } = await import('./routes/analyze.js');
+    const job = getAnalysisJob(jobMatch[1]);
+    if (job) sendJson(res, 200, job);
+    else sendJson(res, 404, { error: 'Unknown or expired job' });
+    return;
+  }
+
+  const postRoutes = ['/v1/analyze', '/v1/analyze/batch', '/v1/jobs'];
+  if (req.method === 'POST' && postRoutes.includes(url.pathname)) {
+    const payload = await readJsonBody(req, res);
+    if (!payload) return;
     try {
       // Lazy-load analysis stack (sharp, tesseract) so /v1/health is ready
       // immediately on cold start — important for Render free-tier deploys.
-      const { analyzeProduct } = await import('./routes/analyze.js');
-      if (!payload.retailer) {
-        sendJson(res, 400, { error: 'retailer is required' });
+      const analysis = await import('./routes/analyze.js');
+      if (url.pathname === '/v1/analyze/batch') {
+        const { items } = payload;
+        if (!Array.isArray(items) || !items.length || items.length > analysis.MAX_BATCH_ITEMS) {
+          sendJson(res, 400, {
+            error: `items must be an array of 1–${analysis.MAX_BATCH_ITEMS} products`,
+          });
+          return;
+        }
+        sendJson(res, 200, { results: await analysis.analyzeBatch(items) });
         return;
       }
-      if (!payload.asin && !payload.barcode) {
-        sendJson(res, 400, { error: 'asin or barcode is required' });
+      const invalid = analysis.validatePayload(payload);
+      if (invalid) {
+        sendJson(res, 400, { error: invalid });
         return;
       }
-      const result = await analyzeProduct(payload);
-      sendJson(res, 200, result);
+      if (url.pathname === '/v1/jobs') {
+        sendJson(res, 202, analysis.submitAnalysisJob(payload));
+        return;
+      }
+      sendJson(res, 200, await analysis.analyzeProduct(payload));
     } catch (e) {
       if (e?.code === 'OCR_BUSY') {
         sendJson(res, 503, { error: e.message }, { 'Retry-After': String(e.retryAfterSeconds) });
@@ -129,6 +131,37 @@ const server = createServer(async (req, res) => {
 
   sendJson(res, 404, { error: 'Not found' });
 });
+
+/**
+ * Read a JSON object body, or answer the request with the error and return null.
+ * @param {import('http').IncomingMessage} req
+ * @param {import('http').ServerResponse} res
+ * @returns {Promise<object | null>}
+ */
+async function readJsonBody(req, res) {
+  // A web page can send a text/plain POST with no CORS preflight; requiring
+  // JSON forces the preflight, which page origins fail.
+  if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
+    sendJson(res, 415, { error: 'Content-Type must be application/json' });
+    return null;
+  }
+  let payload;
+  try {
+    payload = JSON.parse((await readBody(req, MAX_BODY_BYTES)) || '{}');
+  } catch (e) {
+    if (e instanceof PayloadTooLargeError) {
+      sendJson(res, 413, { error: 'Request body too large' }, { Connection: 'close' });
+    } else {
+      sendJson(res, 400, { error: 'Invalid JSON body' });
+    }
+    return null;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    sendJson(res, 400, { error: 'Invalid body' });
+    return null;
+  }
+  return payload;
+}
 
 server.on('error', (err) => {
   console.error('[EcoHealth] server failed to start:', err);

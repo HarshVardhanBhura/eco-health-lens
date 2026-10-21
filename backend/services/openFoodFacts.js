@@ -32,10 +32,58 @@ export async function fetchFirstByBarcodes(barcodes) {
   return null;
 }
 
+/** Only the fields the scorer reads — full OFF records run to hundreds of KB. */
+const OFF_FIELDS = [
+  'product_name',
+  'nutriments',
+  'nutriscore_grade',
+  'nutrition_grades',
+  'ecoscore_grade',
+  'nova_group',
+  'ingredients_text',
+  'ingredients_text_en',
+].join(',');
+
+/**
+ * Barcode lookups are memoized — OFF data is the same for every user, so it is
+ * safe to share: a product for 12 h, "not in OFF" for 1 h. Network failures are
+ * not remembered. Concurrent lookups of one barcode share a single request.
+ */
+const HIT_TTL_MS = 12 * 60 * 60 * 1000;
+const MISS_TTL_MS = 60 * 60 * 1000;
+const MAX_MEMO_ENTRIES = 5000;
+/** @type {Map<string, { product: object | null, at: number }>} */
+const memo = new Map();
+/** @type {Map<string, Promise<{ product: object | null, definitive: boolean }>>} */
+const inFlight = new Map();
+
 export async function fetchByBarcode(barcode) {
   if (!barcode || !/^\d{8,14}$/.test(barcode)) return null;
 
-  const url = `${OFF_BASE}/${barcode}.json`;
+  const known = memo.get(barcode);
+  if (known && Date.now() - known.at < (known.product ? HIT_TTL_MS : MISS_TTL_MS)) {
+    return known.product;
+  }
+  let pending = inFlight.get(barcode);
+  if (!pending) {
+    pending = requestProduct(barcode).finally(() => inFlight.delete(barcode));
+    inFlight.set(barcode, pending);
+  }
+  const { product, definitive } = await pending;
+  if (definitive) {
+    memo.delete(barcode);
+    memo.set(barcode, { product, at: Date.now() });
+    if (memo.size > MAX_MEMO_ENTRIES) memo.delete(memo.keys().next().value);
+  }
+  return product;
+}
+
+/**
+ * @param {string} barcode
+ * @returns {Promise<{ product: object | null, definitive: boolean }>}
+ */
+async function requestProduct(barcode) {
+  const url = `${OFF_BASE}/${barcode}.json?fields=${OFF_FIELDS}`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
 
@@ -44,12 +92,13 @@ export async function fetchByBarcode(barcode) {
       signal: controller.signal,
       headers: { 'User-Agent': 'EcoHealthLens/1.0 (educational MVP)' },
     });
-    if (!res.ok) return null;
+    if (res.status === 404) return { product: null, definitive: true };
+    if (!res.ok) return { product: null, definitive: false };
     const data = await res.json();
-    if (data.status !== 1 || !data.product) return null;
-    return data.product;
+    if (data.status !== 1 || !data.product) return { product: null, definitive: true };
+    return { product: data.product, definitive: true };
   } catch {
-    return null;
+    return { product: null, definitive: false };
   } finally {
     clearTimeout(timeout);
   }

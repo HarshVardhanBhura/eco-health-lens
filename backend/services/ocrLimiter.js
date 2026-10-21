@@ -32,16 +32,18 @@ export function createOcrLimiter({ concurrency = 1, maxQueue = 2, maxWaitMs = 10
   /**
    * Run `job` once a slot is free. The job is told how long it waited so it can
    * shrink its own time budget and still answer before the client gives up.
+   * Background jobs (no client waiting on the request) may pass a longer queue.
    * @template T
    * @param {(waitedMs: number) => Promise<T>} job
+   * @param {{ maxQueue?: number, maxWaitMs?: number }} [limits] per-call overrides
    * @returns {Promise<T>}
    */
-  async function run(job) {
+  async function run(job, limits = {}) {
     const queuedAt = Date.now();
     if (active < concurrency) {
       active++;
     } else {
-      if (waiting.length >= maxQueue) throw new OcrBusyError();
+      if (waiting.length >= (limits.maxQueue ?? maxQueue)) throw new OcrBusyError();
       await new Promise((resolve, reject) => {
         const grant = () => {
           clearTimeout(timer);
@@ -50,7 +52,7 @@ export function createOcrLimiter({ concurrency = 1, maxQueue = 2, maxWaitMs = 10
         const timer = setTimeout(() => {
           waiting.splice(waiting.indexOf(grant), 1);
           reject(new OcrBusyError());
-        }, maxWaitMs);
+        }, limits.maxWaitMs ?? maxWaitMs);
         waiting.push(grant);
       });
     }

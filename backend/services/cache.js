@@ -31,6 +31,7 @@ function loadStore() {
 }
 
 function saveStore() {
+  saveTimer = null;
   try {
     mkdirSync(dirname(CACHE_FILE), { recursive: true });
     writeFileSync(CACHE_FILE, JSON.stringify(memory), 'utf8');
@@ -39,7 +40,25 @@ function saveStore() {
   }
 }
 
+/**
+ * The whole store is rewritten on save (several MB when full), and a listing
+ * batch stores up to 24 results at once — so writes are coalesced instead of
+ * blocking the event loop once per result.
+ */
+const SAVE_DELAY_MS = 2000;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let saveTimer = null;
+
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(saveStore, SAVE_DELAY_MS);
+  saveTimer.unref?.();
+}
+
 loadStore();
+process.once('exit', () => {
+  if (saveTimer) saveStore();
+});
 
 /**
  * Results are computed from page data and pack images the client sends, so the
@@ -101,7 +120,7 @@ export function getCached(key) {
   const ttl = row.ttl || TTL_SECONDS;
   if (now - row.created_at > ttl) {
     delete memory[key];
-    saveStore();
+    scheduleSave();
     return null;
   }
   return row.payload;
@@ -121,7 +140,7 @@ export function setCached(key, result, ttlSeconds = TTL_SECONDS) {
     ttl: ttlSeconds,
   };
   pruneStore(now);
-  saveStore();
+  scheduleSave();
 }
 
 /**

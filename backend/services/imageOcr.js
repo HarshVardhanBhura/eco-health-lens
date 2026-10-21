@@ -24,6 +24,7 @@ import {
 } from './labelOcr.js';
 import { looksLightOnDark } from './labelPreprocess.js';
 import { createMemoizedOcrWorker } from './ocrMemo.js';
+import { OCR_TIME_SCALE } from './ocrTiming.js';
 
 const NUTRITION_ALT_RE =
   /nutrition|ingredient|label|facts|back\s*of|pack|barcode|composition|allergen|per\s*100/i;
@@ -496,12 +497,14 @@ function applyCompositionText(state, text) {
 
 /**
  * @param {Array<{ url: string, alt?: string }>} images
- * @param {{ selectedImageUrl?: string, imageBuffers?: Array<{ base64: string, mimeType?: string, alt?: string, url?: string }> }} [options]
+ * @param {{ selectedImageUrl?: string, imageBuffers?: Array<{ base64: string, mimeType?: string, alt?: string, url?: string }>, timeScale?: number }} [options]
+ *   timeScale stretches the per-pass windows on hosts slower than one full core.
  */
 export async function extractFromProductImages(images, options = {}) {
   const deadline =
     options.deadline ??
     (options.ocrBudgetMs ? Date.now() + options.ocrBudgetMs : Date.now() + DEFAULT_OCR_BUDGET_MS);
+  const timeScale = Math.max(1, options.timeScale ?? OCR_TIME_SCALE);
 
   let imageBuffers = options.imageBuffers || [];
   const selectedImageId = amazonImageIdFromUrl(options.selectedImageUrl || '');
@@ -617,7 +620,7 @@ export async function extractFromProductImages(images, options = {}) {
     // escalation, whose winning pass lands ~17s in, so the ceiling must cover that.
     // The cheap keyword gate keeps this heavy path from running on non-label images,
     // so at most one image per request actually spends it.
-    const PER_IMAGE_OCR_MS = 20_000;
+    const PER_IMAGE_OCR_MS = 20_000 * timeScale;
     // The cheap keyword-gate pass must show at least one
     // of these before we spend the expensive crop+preprocess escalation. Busy
     // lifestyle/food shots mis-triaged as nutrition slides produce none, so they
@@ -627,9 +630,9 @@ export async function extractFromProductImages(images, options = {}) {
     // Cap the cheap keyword-gate pass so it can't itself eat the per-image
     // budget (a busy composite's single flat pass is ~1.5s; multi-psm fallback
     // was burning 5s+ on images we end up discarding anyway).
-    const GATE_PASS_MS = 4_000;
+    const GATE_PASS_MS = 4_000 * timeScale;
     // White marketing nutrition panels need contrast + multi-region OCR (~25–35s).
-    const PER_IMAGE_OCR_MS_LABEL = 35_000;
+    const PER_IMAGE_OCR_MS_LABEL = 35_000 * timeScale;
     const ocrWithEscalation = async (buffer, url, labelImage, deadline, imageRole, opts = {}) => {
       // Start with ONE cheap flat pass — it both reads clean infographic slides
       // outright and tells us (via keywords) whether escalation is worthwhile.

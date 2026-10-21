@@ -10,6 +10,7 @@
  *   npm test                  offline tier only (runs in <2s, no network)
  *   npm run test:live         also downloads images and runs zxing + OCR
  */
+import './setup-env.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +32,8 @@ import { mergeProductData } from '../services/merge.js';
 import { isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
 import { cacheKey } from '../services/cache.js';
 import { createOcrLimiter } from '../services/ocrLimiter.js';
+import { cgroupCpuShare } from '../services/ocrTiming.js';
+import { analyzeBatch, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
 
 const LIVE = process.argv.includes('--live');
@@ -385,6 +388,81 @@ async function runOcrLimiterTests() {
   expect('failed job frees its slot', (await failing.run(async () => 'ok')) === 'ok');
 }
 
+/** OCR windows stretch by the container's CPU quota (Render free tier: 0.1 CPU). */
+function runCpuShareTests() {
+  const reader = (files) => (path) => {
+    if (path in files) return files[path];
+    throw new Error(`ENOENT: ${path}`);
+  };
+  const v1 = (quota) => ({
+    '/sys/fs/cgroup/cpu/cpu.cfs_quota_us': quota,
+    '/sys/fs/cgroup/cpu/cpu.cfs_period_us': '100000\n',
+  });
+  const cases = [
+    ['cgroup v2 quota', reader({ '/sys/fs/cgroup/cpu.max': '10000 100000\n' }), 0.1],
+    ['cgroup v2 unlimited', reader({ '/sys/fs/cgroup/cpu.max': 'max 100000\n' }), null],
+    ['cgroup v1 quota', reader(v1('50000\n')), 0.5],
+    ['cgroup v1 unlimited', reader(v1('-1\n')), null],
+    ['no cgroup files', reader({}), null],
+  ];
+  for (const [label, read, expected] of cases) {
+    const actual = cgroupCpuShare(read);
+    if (actual === expected) passed++;
+    else {
+      failed++;
+      failures.push(`CPU share — ${label}: got ${actual}, expected ${expected}`);
+    }
+  }
+}
+
+/** Listing batches score page data only; deep-analysis jobs are shared and reused. */
+async function runBatchAndJobTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`batch/jobs — ${label}`);
+    }
+  };
+  const product = (asin, extra = {}) => ({
+    retailer: 'amazon_in',
+    asin,
+    url: `https://www.amazon.in/dp/${asin}`,
+    title: 'Classic Salted Bhujia Namkeen 200g',
+    ingredientsText: 'Gram flour (besan), edible vegetable oil (palmolein), moth bean flour, salt, spices',
+    ...extra,
+  });
+
+  const results = await analyzeBatch([
+    product('B0TESTBAT1'),
+    { retailer: 'amazon_in', asin: 'B0TESTBAT2' },
+    product('B0TESTBAT3', { productImageBuffers: [{ base64: 'AAAA', imageRole: 'nutrition_table' }] }),
+  ]);
+  expect(
+    'one result per item, in input order',
+    results.map((r) => r.asin).join() === 'B0TESTBAT1,B0TESTBAT2,B0TESTBAT3'
+  );
+  expect('a valid item is scored', results[0].result?.health?.total != null);
+  expect('an invalid item gets its own error', results[1].error === 'title or url is required');
+  expect('pack images are not OCR’d in a batch', results[2].result?.enrichment?.ocrRan === false);
+
+  const payload = product('B0TESTJOB1');
+  const job = submitAnalysisJob(payload);
+  expect(
+    'identical payloads share one job',
+    submitAnalysisJob({ ...payload, url: `${payload.url}?ref=listing` }).jobId === job.jobId
+  );
+  let view = getAnalysisJob(job.jobId);
+  for (let i = 0; i < 250 && (view.status === 'queued' || view.status === 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    view = getAnalysisJob(job.jobId);
+  }
+  expect('a job finishes with its result', view.status === 'done' && view.result?.asin === 'B0TESTJOB1');
+  expect('a finished job is reused', submitAnalysisJob(payload).jobId === job.jobId);
+  expect('forceRefresh starts a new job', submitAnalysisJob({ ...payload, forceRefresh: true }).jobId !== job.jobId);
+  expect('unknown job id', getAnalysisJob('00000000-0000-0000-0000-000000000000') === null);
+}
+
 /** OCR passes are reused by image pixels + settings only, and never stale or mismatched. */
 async function runOcrMemoTests() {
   const expect = (label, ok) => {
@@ -610,7 +688,9 @@ runImageHostAllowlistTests();
 runResultBarcodeTests();
 runCacheKeyTests();
 runCorsPolicyTests();
+runCpuShareTests();
 await runOcrLimiterTests();
+await runBatchAndJobTests();
 await runOcrMemoTests();
 await runCompositionMergeTest();
 

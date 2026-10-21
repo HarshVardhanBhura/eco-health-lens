@@ -4,8 +4,16 @@
 
 import { getApiBaseUrl, getApiMode, API_BASE_URL_OVERRIDE_KEY } from '../shared/config.js';
 
-const CACHE_PREFIX = 'analysis:v74:';
+/** Product-page analyses (may include pack-label OCR). */
+const CACHE_PREFIX = 'analysis:v85:';
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_PRODUCT_ENTRIES = 200;
+/** Listing-card scores (page text only, no OCR). */
+const LISTING_PREFIX = 'listing:v1:';
+const LISTING_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_LISTING_ENTRIES = 400;
+/** Older cache generations, removed on install/update. */
+const CACHE_FAMILIES = ['analysis:', 'listing:'];
 
 const PANEL_CONTEXT_KEY = 'panelContext';
 
@@ -140,6 +148,10 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  // Per-tab state would otherwise pile up in the 10 MB session store.
+  chrome.storage.session
+    .remove([`tabAnalysis:${tabId}`, `tabListing:${tabId}`, `tabPanelView:${tabId}`])
+    .catch(() => {});
   getPanelContext().then(({ tabId: ownerTabId, windowId: ownerWindowId }) => {
     if (tabId !== ownerTabId) return;
     closeSidePanel(tabId, ownerWindowId).catch(() => {});
@@ -170,13 +182,83 @@ async function getCached(asin) {
   return entry.result;
 }
 
+/** @type {Promise<void>} Serializes cache writes so index updates never race. */
+let cacheWrites = Promise.resolve();
+
+/**
+ * Store results under `prefix + asin`, keeping the newest `max` per prefix.
+ * chrome.storage.local has a 10 MB quota; an unbounded cache eventually made
+ * every write — and so every analysis — fail. A failed write is only logged.
+ * @param {string} prefix
+ * @param {Array<[string, object]>} entries [asin, result] pairs
+ * @param {number} max
+ */
+function putCached(prefix, entries, max) {
+  cacheWrites = cacheWrites
+    .then(async () => {
+      const indexKey = `${prefix}index`;
+      const now = Date.now();
+      const index = (await chrome.storage.local.get(indexKey))[indexKey] || {};
+      /** @type {Record<string, unknown>} */
+      const writes = {};
+      for (const [asin, result] of entries) {
+        writes[prefix + asin] = { ts: now, result };
+        index[asin] = now;
+      }
+      const asins = Object.keys(index);
+      const evicted =
+        asins.length > max ? asins.sort((a, b) => index[a] - index[b]).slice(0, asins.length - max) : [];
+      for (const asin of evicted) delete index[asin];
+      writes[indexKey] = index;
+      if (evicted.length) await chrome.storage.local.remove(evicted.map((asin) => prefix + asin));
+      await chrome.storage.local.set(writes);
+    })
+    .catch((e) => console.warn('[EcoHealth] cache write failed', e?.message || e));
+  return cacheWrites;
+}
+
 /**
  * @param {string} asin
  * @param {import('../shared/types.js').AnalysisResult} result
  */
 async function setCached(asin, result) {
-  const key = `${CACHE_PREFIX}${asin}`;
-  await chrome.storage.local.set({ [key]: { ts: Date.now(), result } });
+  await putCached(CACHE_PREFIX, [[asin, result]], MAX_PRODUCT_ENTRIES);
+}
+
+/**
+ * Best stored result per ASIN: a product-page analysis (may have read the pack
+ * label) wins over a listing-card score.
+ * @param {string[]} asins
+ * @returns {Promise<Record<string, object>>}
+ */
+async function getStoredResults(asins) {
+  const data = await chrome.storage.local.get(
+    asins.flatMap((asin) => [CACHE_PREFIX + asin, LISTING_PREFIX + asin])
+  );
+  const now = Date.now();
+  /** @type {Record<string, object>} */
+  const out = {};
+  for (const asin of asins) {
+    const product = data[CACHE_PREFIX + asin];
+    const card = data[LISTING_PREFIX + asin];
+    if (product && now - product.ts <= CACHE_TTL_MS) {
+      out[asin] = { ...product.result, _source: 'product' };
+    } else if (card && now - card.ts <= LISTING_TTL_MS) {
+      out[asin] = { ...card.result, _source: 'listing' };
+    }
+  }
+  return out;
+}
+
+/**
+ * Panel copy of a payload: pack images (several MB of base64) would overflow
+ * the 10 MB session store, and the panel never reads them.
+ * @param {object | undefined} payload
+ */
+function panelPayload(payload) {
+  if (!payload) return payload;
+  const { productImageBuffers, productImageClarity, ...rest } = payload;
+  return rest;
 }
 
 /**
@@ -185,7 +267,10 @@ async function setCached(asin, result) {
  */
 async function setTabAnalysis(tabId, data) {
   const key = `tabAnalysis:${tabId}`;
-  await chrome.storage.session.set({ [key]: data, panelTabId: tabId });
+  await chrome.storage.session.set({
+    [key]: { ...data, payload: panelPayload(data.payload) },
+    panelTabId: tabId,
+  });
 }
 
 /**
@@ -254,6 +339,99 @@ async function fetchAnalysis(payload) {
   throw lastErr;
 }
 
+/**
+ * Score listing cards from page data (no OCR). Falls back to one request per
+ * product on a backend that predates the batch route.
+ * @param {object[]} payloads
+ * @returns {Promise<Array<{ asin: string, result?: object, error?: string }>>}
+ */
+async function analyzeBatchRemote(payloads) {
+  await wakeBackend();
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/v1/analyze/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: payloads }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (res.status === 404) {
+    const results = [];
+    for (const payload of payloads) {
+      try {
+        results.push({ asin: payload.asin, result: await fetchAnalysis({ ...payload, skipImageOcr: true }) });
+      } catch (e) {
+        results.push({ asin: payload.asin, error: String(e?.message || e) });
+      }
+    }
+    return results;
+  }
+  if (!res.ok) throw new Error((await res.text()) || `API ${res.status}`);
+  return (await res.json()).results || [];
+}
+
+/**
+ * Start a deep analysis (pack-image OCR) as a server job.
+ * @param {object} payload
+ * @returns {Promise<{ unsupported?: true, busy?: true, job?: { jobId: string, status: string, result?: object, error?: string } }>}
+ */
+async function submitDeepAnalysis(payload) {
+  await wakeBackend();
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/v1/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    // Uploading the pack images is the slow part on a weak connection.
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (res.status === 404) return { unsupported: true };
+  if (res.status === 503) return { busy: true };
+  if (!res.ok) throw new Error((await res.text()) || `API ${res.status}`);
+  return { job: await res.json() };
+}
+
+/**
+ * @param {string} jobId
+ * @returns {Promise<{ jobId: string, status: string, result?: object, error?: string }>}
+ */
+async function pollDeepAnalysis(jobId) {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/v1/jobs/${encodeURIComponent(jobId)}`, {
+    signal: AbortSignal.timeout(20_000),
+  });
+  // Server restarted (free tier spins down) or the job expired.
+  if (res.status === 404) return { jobId, status: 'error', error: 'Job no longer exists' };
+  if (!res.ok) throw new Error(`API ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Cache a finished analysis and, when `publish`, hand it to the tab's panel.
+ * @param {{ asin: string, title?: string }} payload
+ * @param {object} result
+ * @param {number | undefined} tabId
+ * @param {boolean} [publish]
+ */
+async function recordResult(payload, result, tabId, publish = true) {
+  result.asin = payload.asin;
+  result.title = result.title || payload.title;
+  delete result._fromExtensionCache;
+  const cacheable =
+    result.enrichment?.nutritionSource === 'label_ocr' ||
+    result.enrichment?.nutritionSource === 'open_food_facts' ||
+    result.enrichment?.nutritionSource === 'pack_label_partial' ||
+    (result.confidence && result.confidence !== 'low' && result.enrichment?.nutritionSource !== 'ingredient_estimate');
+  if (cacheable) await setCached(payload.asin, result);
+
+  if (tabId != null && publish) {
+    await setTabAnalysis(tabId, { asin: payload.asin, result, payload });
+    chrome.tabs
+      .sendMessage(tabId, { type: 'ANALYSIS_UPDATED', asin: payload.asin, result })
+      .catch(() => {});
+  }
+  return result;
+}
+
 async function clearCachedAsin(asin) {
   if (!asin) return;
   await chrome.storage.local.remove(`${CACHE_PREFIX}${asin}`);
@@ -274,15 +452,9 @@ async function analyzeProduct(payload, tabId, forceRefresh = false, publish = tr
       const cachedResult = { ...cached, _fromExtensionCache: true };
       if (tabId != null && publish) {
         await setTabAnalysis(tabId, { asin: payload.asin, result: cachedResult, payload });
-        try {
-          chrome.tabs.sendMessage(tabId, {
-            type: 'ANALYSIS_UPDATED',
-            asin: payload.asin,
-            result: cachedResult,
-          });
-        } catch {
-          // Content script may not be ready yet.
-        }
+        chrome.tabs
+          .sendMessage(tabId, { type: 'ANALYSIS_UPDATED', asin: payload.asin, result: cachedResult })
+          .catch(() => {});
       }
       return cachedResult;
     }
@@ -291,35 +463,12 @@ async function analyzeProduct(payload, tabId, forceRefresh = false, publish = tr
   // Forward forceRefresh so the backend also bypasses its (short-lived) cache on
   // a manual retry; otherwise it would return the same cached weak result.
   const result = await fetchAnalysis(forceRefresh ? { ...payload, forceRefresh: true } : payload);
-  result.asin = payload.asin;
-  result.title = result.title || payload.title;
-  delete result._fromExtensionCache;
-  const cacheable =
-    result.enrichment?.nutritionSource === 'label_ocr' ||
-    result.enrichment?.nutritionSource === 'open_food_facts' ||
-    result.enrichment?.nutritionSource === 'pack_label_partial' ||
-    (result.confidence && result.confidence !== 'low' && result.enrichment?.nutritionSource !== 'ingredient_estimate');
-  if (cacheable) await setCached(payload.asin, result);
-
-  if (tabId != null && publish) {
-    await setTabAnalysis(tabId, { asin: payload.asin, result, payload });
-    try {
-      chrome.tabs.sendMessage(tabId, {
-        type: 'ANALYSIS_UPDATED',
-        asin: payload.asin,
-        result,
-      });
-    } catch {
-      // Content script may not be ready yet.
-    }
-  }
-
-  return result;
+  return recordResult(payload, result, tabId, publish);
 }
 
 async function clearAnalysisCache() {
   const all = await chrome.storage.local.get(null);
-  const keys = Object.keys(all).filter((k) => k.startsWith(CACHE_PREFIX));
+  const keys = Object.keys(all).filter((k) => CACHE_FAMILIES.some((family) => k.startsWith(family)));
   if (keys.length) {
     await chrome.storage.local.remove(keys);
   }
@@ -359,6 +508,86 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'ANALYZE_BATCH' && Array.isArray(message.payloads)) {
+    (async () => {
+      const results = await analyzeBatchRemote(message.payloads);
+      const titles = new Map(message.payloads.map((p) => [p.asin, p.title]));
+      const scored = results.filter((r) => r.asin && r.result);
+      for (const r of scored) {
+        r.result.asin = r.asin;
+        r.result.title = r.result.title || titles.get(r.asin);
+      }
+      await putCached(
+        LISTING_PREFIX,
+        scored.map((r) => [r.asin, r.result]),
+        MAX_LISTING_ENTRIES
+      );
+      sendResponse({ ok: true, results });
+    })().catch((err) => {
+      console.warn('[EcoHealth] listing batch failed', err?.message || err);
+      sendResponse({ ok: false, error: String(err?.message || err) });
+    });
+    return true;
+  }
+
+  if (message.type === 'GET_LISTING_CACHE' && Array.isArray(message.asins)) {
+    getStoredResults(message.asins)
+      .then((results) => sendResponse({ ok: true, results }))
+      .catch(() => sendResponse({ ok: true, results: {} }));
+    return true;
+  }
+
+  if (message.type === 'GET_LISTING_RESULT' && message.asin) {
+    getStoredResults([message.asin])
+      .then((results) => sendResponse({ ok: true, result: results[message.asin] || null }))
+      .catch(() => sendResponse({ ok: true, result: null }));
+    return true;
+  }
+
+  if (message.type === 'LISTING_UPDATE' && Array.isArray(message.items)) {
+    const tabId = sender.tab?.id;
+    if (tabId == null) return false;
+    (async () => {
+      const key = `tabListing:${tabId}`;
+      const previous = (await chrome.storage.session.get(key))[key];
+      /** @type {Record<string, unknown>} */
+      const writes = { [key]: { url: message.url, items: message.items, updatedAt: Date.now() } };
+      // A new listing page opens on its compare list, not the last product viewed.
+      if (previous?.url !== message.url) writes[`tabPanelView:${tabId}`] = 'compare';
+      await chrome.storage.session.set(writes);
+      sendResponse({ ok: true });
+    })().catch((e) => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+
+  if (message.type === 'SUBMIT_DEEP_ANALYSIS' && message.payload) {
+    const tabId = sender.tab?.id;
+    (async () => {
+      const submitted = await submitDeepAnalysis(message.payload);
+      const job = submitted.job;
+      if (job?.status === 'done' && job.result) {
+        job.result = await recordResult(message.payload, job.result, tabId, message.publish !== false);
+      }
+      sendResponse({ ok: true, ...submitted });
+    })().catch((err) => {
+      console.warn('[EcoHealth] deep analysis submit failed', err?.message || err);
+      sendResponse({ ok: false, error: String(err?.message || err) });
+    });
+    return true;
+  }
+
+  if (message.type === 'POLL_DEEP_ANALYSIS' && message.jobId && message.meta?.asin) {
+    const tabId = sender.tab?.id;
+    (async () => {
+      const job = await pollDeepAnalysis(message.jobId);
+      if (job.status === 'done' && job.result) {
+        job.result = await recordResult(message.meta, job.result, tabId, message.publish !== false);
+      }
+      sendResponse({ ok: true, job });
+    })().catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
   if (message.type === 'PUBLISH_ANALYSIS_RESULT') {
     const tabId = sender.tab?.id;
     if (tabId == null || !message.result || !message.asin) {
@@ -395,6 +624,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             payload: message.payload,
           });
         }
+        // Listing pages open either one card's details or the compare list.
+        await chrome.storage.session.set({
+          [`tabPanelView:${tabId}`]: message.view || (message.result ? 'detail' : 'compare'),
+        });
         await setPanelForTab(tabId);
         sendResponse({ ok: true });
       } catch (e) {
@@ -465,7 +698,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       const data = await getTabAnalysis(tabId);
-      sendResponse({ ok: true, ...data });
+      const extra = await chrome.storage.session.get([`tabListing:${tabId}`, `tabPanelView:${tabId}`]);
+      sendResponse({
+        ok: true,
+        ...data,
+        listing: extra[`tabListing:${tabId}`] || null,
+        view: extra[`tabPanelView:${tabId}`] || null,
+      });
     })();
     return true;
   }

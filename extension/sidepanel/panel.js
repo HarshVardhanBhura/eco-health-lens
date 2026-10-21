@@ -21,6 +21,15 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
 }
 
+/** Same thresholds as the page badge (content/ui/badge.js). */
+function scoreBand(score) {
+  if (score == null || Number.isNaN(Number(score))) return null;
+  const n = Number(score);
+  if (n < 40) return 'band-low';
+  if (n < 70) return 'band-mid';
+  return 'band-high';
+}
+
 /** @type {HTMLElement | null} */
 let activeGradePill = null;
 
@@ -140,6 +149,7 @@ function openGradePopover(anchor, type, grade, productRationale, onSeeWhy) {
 }
 
 function hideAllSections() {
+  $('compare-section')?.classList.add('hidden');
   $('loading')?.classList.add('hidden');
   $('error')?.classList.add('hidden');
   $('low-confidence')?.classList.add('hidden');
@@ -628,6 +638,143 @@ function showError(msg) {
 /** @type {number | null} */
 let activePanelTabId = null;
 
+/**
+ * @typedef {{ asin: string, title: string, thumb: string, url: string, state: string,
+ *   kind: 'health' | 'eco' | null, score: number | null, grade: string | null,
+ *   estimated: boolean, fromLabel: boolean }} ListingItem
+ */
+
+/** @type {{ url: string, items: ListingItem[] } | null} product cards on the panel's tab */
+let currentListing = null;
+/** @type {'detail' | 'compare'} */
+let panelView = 'detail';
+
+const AMAZON_IMAGE_URL = /^https:\/\/(?:m\.media-amazon\.com|images-[a-z]{2}\.ssl-images-amazon\.com)\//;
+
+/** @param {ListingItem} item */
+function compareRow(item, rank) {
+  const li = document.createElement('li');
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'compare-item';
+  btn.disabled = item.state !== 'done';
+
+  const rankEl = document.createElement('span');
+  rankEl.className = 'compare-rank';
+  rankEl.textContent = rank ? String(rank) : '';
+
+  const thumb = document.createElement('img');
+  thumb.className = 'compare-thumb';
+  thumb.alt = '';
+  if (AMAZON_IMAGE_URL.test(item.thumb || '')) thumb.src = item.thumb;
+
+  const text = document.createElement('span');
+  text.className = 'compare-text';
+  const title = document.createElement('span');
+  title.className = 'compare-title';
+  title.textContent = item.title || item.asin;
+  const meta = document.createElement('span');
+  meta.className = 'compare-meta';
+  meta.textContent = [
+    item.grade ? `Grade ${item.grade}` : '',
+    item.fromLabel ? 'pack label read' : item.estimated ? '≈ estimate' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  text.append(title, meta);
+
+  const score = document.createElement('span');
+  score.className = `compare-score ${scoreBand(item.score) || ''}`;
+  score.textContent =
+    item.score != null ? String(item.score) : item.state === 'done' ? '?' : item.state === 'failed' ? '!' : '…';
+
+  btn.append(rankEl, thumb, text, score);
+  btn.addEventListener('click', () => openCompareItem(item.asin));
+  li.appendChild(btn);
+  return li;
+}
+
+/**
+ * Listing pages: every product card on the page, best score first, health
+ * (food) and eco (other goods) ranked separately.
+ * @param {{ items: ListingItem[] }} listing
+ */
+function renderCompare(listing) {
+  panelView = 'compare';
+  closeGradePopover();
+  hideAllSections();
+  $('back-to-compare')?.classList.add('hidden');
+  $('open-product')?.classList.add('hidden');
+  $('refresh-analysis')?.classList.add('hidden');
+  $('product-title').textContent = 'Compare products on this page';
+  $('sources').textContent = '';
+
+  const items = listing.items || [];
+  const byScore = (a, b) => b.score - a.score;
+  const groups = [
+    ['Health score — food', items.filter((i) => i.kind === 'health' && i.score != null).sort(byScore), true],
+    ['Eco score — other products', items.filter((i) => i.kind === 'eco' && i.score != null).sort(byScore), true],
+    ['Not enough data to score', items.filter((i) => i.state === 'done' && i.score == null), false],
+    ['Scoring now', items.filter((i) => ['new', 'queued', 'scoring', 'paused'].includes(i.state)), false],
+    ['Not loaded yet — scroll to them on the page', items.filter((i) => i.state === 'waiting'), false],
+    ['Could not score (tap the badge on the page to retry)', items.filter((i) => i.state === 'failed'), false],
+  ];
+  const scored = groups[0][1].length + groups[1][1].length;
+
+  const conf = $('confidence');
+  conf.className = 'confidence';
+  conf.textContent = `${scored} of ${items.length} products scored`;
+  $('compare-note').textContent =
+    'Scored from each product page’s text (ingredients, category, materials); ≈ marks estimated nutrition. ' +
+    'Open a product to read its pack label for an exact score.';
+
+  const container = $('compare-groups');
+  container.replaceChildren();
+  for (const [heading, list, ranked] of groups) {
+    if (!list.length) continue;
+    const group = document.createElement('section');
+    group.className = 'compare-group';
+    const h2 = document.createElement('h2');
+    h2.textContent = `${heading} (${list.length})`;
+    const ol = document.createElement('ol');
+    ol.className = 'compare-list';
+    list.forEach((item, i) => ol.appendChild(compareRow(item, ranked ? i + 1 : 0)));
+    group.append(h2, ol);
+    container.appendChild(group);
+  }
+  $('compare-section').classList.remove('hidden');
+}
+
+/**
+ * One product's full analysis; on a listing tab, with a way back to the list.
+ * @param {object} result
+ */
+function showDetail(result) {
+  panelView = 'detail';
+  setRefreshBusy(false);
+  render(result);
+  const fromListing = Boolean(currentListing?.items?.length);
+  $('back-to-compare')?.classList.toggle('hidden', !fromListing);
+  // Refresh re-analyses the tab's product page, which a listing tab doesn't have.
+  $('refresh-analysis')?.classList.toggle('hidden', fromListing);
+  const open = $('open-product');
+  const item = currentListing?.items?.find((i) => i.asin === result.asin);
+  if (open) {
+    open.classList.toggle('hidden', !fromListing || !item?.url);
+    open.onclick = () => {
+      if (activePanelTabId != null && item?.url) chrome.tabs.update(activePanelTabId, { url: item.url });
+    };
+  }
+}
+
+/** @param {string} asin */
+function openCompareItem(asin) {
+  chrome.runtime.sendMessage({ type: 'GET_LISTING_RESULT', asin }, (response) => {
+    if (chrome.runtime.lastError || !response?.result) return;
+    showDetail(response.result);
+  });
+}
+
 function setRefreshBusy(busy) {
   const btn = $('refresh-analysis');
   if (!btn) return;
@@ -679,7 +826,8 @@ function loadForTab(tabId) {
       showError('Could not load analysis. Open an Amazon India product page first.');
       return;
     }
-    if (!response?.result) {
+    currentListing = response?.listing?.items?.length ? response.listing : null;
+    if (!response?.result && !currentListing) {
       $('loading')?.classList.remove('hidden');
       $('loading').textContent =
         'No analysis on this tab. Open an Amazon India product page and wait for the badge.';
@@ -688,7 +836,8 @@ function loadForTab(tabId) {
     }
     chrome.runtime.sendMessage({ type: 'PANEL_CLAIM_TAB', tabId }).catch(() => {});
     setRefreshBusy(false);
-    render(response.result);
+    if (currentListing && (response.view !== 'detail' || !response.result)) renderCompare(currentListing);
+    else showDetail(response.result);
   });
 }
 
@@ -733,6 +882,12 @@ function initTabSwitchGuard() {
   });
 }
 
+function initCompareNavigation() {
+  $('back-to-compare')?.addEventListener('click', () => {
+    if (currentListing) renderCompare(currentListing);
+  });
+}
+
 function initRefreshButton() {
   $('refresh-analysis')?.addEventListener('click', () => {
     if (activePanelTabId == null) {
@@ -767,6 +922,7 @@ function initApiDevBar() {
 }
 
 initGradePopover();
+initCompareNavigation();
 initRefreshButton();
 initTabSwitchGuard();
 initApiDevBar();
@@ -780,9 +936,15 @@ chrome.runtime.onMessage.addListener((message) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'session' || activePanelTabId == null) return;
+  const listingChange = changes[`tabListing:${activePanelTabId}`];
+  if (listingChange) {
+    const listing = listingChange.newValue;
+    currentListing = listing?.items?.length ? listing : null;
+    // Cards keep scoring while the list is open.
+    if (panelView === 'compare' && currentListing) renderCompare(currentListing);
+  }
   const key = `tabAnalysis:${activePanelTabId}`;
   if (changes[key]?.newValue?.result) {
-    setRefreshBusy(false);
-    render(changes[key].newValue.result);
+    showDetail(changes[key].newValue.result);
   }
 });

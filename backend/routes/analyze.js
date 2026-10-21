@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { fetchFirstByBarcodes } from '../services/openFoodFacts.js';
 import { extractBarcodesFromBuffers, offHasUsableNutrition } from '../services/barcodeScan.js';
 import { extractFromProductImages } from '../services/imageOcr.js';
@@ -10,7 +11,8 @@ import { scoreAdditives, parseIngredientsWithSentiment } from '../scoring/ingred
 import { buildHealthScore } from '../scoring/health.js';
 import { buildEcoScore } from '../scoring/eco.js';
 import { cacheKey, getCached, setCached } from '../services/cache.js';
-import { ocrLimiter } from '../services/ocrLimiter.js';
+import { OcrBusyError, ocrLimiter } from '../services/ocrLimiter.js';
+import { OCR_TIME_SCALE } from '../services/ocrTiming.js';
 import { hasRichIngredientList } from '../scoring/ingredientInference.js';
 import { buildMultiVariantAnalysis } from '../scoring/variants.js';
 import {
@@ -28,10 +30,27 @@ const DISCLAIMER =
 /** Floor for the OCR budget after time spent queued for an OCR slot is deducted. */
 const MIN_OCR_BUDGET_MS = 8_000;
 
+/** Listing pages score many products at once; this many run in parallel. */
+const BATCH_CONCURRENCY = 6;
+export const MAX_BATCH_ITEMS = 24;
+
+/**
+ * Deep analyses (pack-image OCR) run as jobs the client polls, instead of one
+ * request racing the host's timeout — OCR is no longer cut off part-way and
+ * reported as "insufficient data". The budget grows on slow hosts (Render free
+ * tier: 0.1 CPU). Jobs hold their payload (pack images) while queued, so the
+ * queue stays short.
+ */
+const JOB_OCR_BUDGET_MS =
+  Number(process.env.OCR_JOB_BUDGET_MS) || Math.min(240_000, 60_000 * OCR_TIME_SCALE);
+const JOB_QUEUE = { maxQueue: Number(process.env.OCR_JOB_QUEUE) || 4, maxWaitMs: 15 * 60_000 };
+const JOB_TTL_MS = 15 * 60_000;
+const MAX_JOBS = 200;
+
 /**
  * @param {object} payload
  */
-function validatePayload(payload) {
+export function validatePayload(payload) {
   if (!payload || typeof payload !== 'object') return 'Invalid body';
   if (!payload.retailer) return 'retailer is required';
   if (!payload.asin && !payload.barcode) return 'asin or barcode is required';
@@ -71,9 +90,20 @@ function computeConfidence(merged, sources) {
 }
 
 /**
- * @param {object} payload
+ * @typedef {{
+ *   ocrBudgetMs?: number,
+ *   queue?: { maxQueue?: number, maxWaitMs?: number },
+ *   onStart?: () => void,
+ * }} AnalyzeOptions
+ *   ocrBudgetMs: fixed OCR budget (background jobs; no client is waiting).
+ *   queue: OCR-limiter overrides for this call. onStart: called when work begins.
  */
-export async function analyzeProduct(payload) {
+
+/**
+ * @param {object} payload
+ * @param {AnalyzeOptions} [options]
+ */
+export async function analyzeProduct(payload, options = {}) {
   const key = cacheKey(payload);
   // A manual retry (forceRefresh) or a targeted gallery-image re-analysis must
   // re-run rather than return a previously cached (possibly weak) result.
@@ -86,16 +116,18 @@ export async function analyzeProduct(payload) {
   const imageWork =
     payload.skipImageOcr !== true &&
     ((payload.productImageBuffers || []).length > 0 || (payload.productImages || []).length > 0);
-  if (!imageWork) return runAnalysis(payload, key, 0);
-  return ocrLimiter.run((waitedMs) => runAnalysis(payload, key, waitedMs));
+  if (!imageWork) return runAnalysis(payload, key, 0, options);
+  return ocrLimiter.run((waitedMs) => runAnalysis(payload, key, waitedMs, options), options.queue);
 }
 
 /**
  * @param {object} payload
  * @param {string} key cache key for this payload
  * @param {number} ocrWaitMs time spent queued for an OCR slot
+ * @param {AnalyzeOptions} options
  */
-async function runAnalysis(payload, key, ocrWaitMs) {
+async function runAnalysis(payload, key, ocrWaitMs, options) {
+  options.onStart?.();
   let imageData = null;
   // Fresh fruit/veg has no barcode, label, or ingredient list — detect it early
   // so we can skip the (slow, pointless) image OCR and score it as a whole food.
@@ -193,8 +225,8 @@ async function runAnalysis(payload, key, ocrWaitMs) {
       ocrSelectedOnly: payload.ocrSelectedOnly === true,
       autoNutritionOcr: payload.autoNutritionOcr === true,
       // Time spent queued comes out of the budget so the response still lands
-      // before the extension's request timeout.
-      ocrBudgetMs: Math.max(MIN_OCR_BUDGET_MS, ocrBudgetMs - ocrWaitMs),
+      // before the extension's request timeout (jobs have no such deadline).
+      ocrBudgetMs: options.ocrBudgetMs ?? Math.max(MIN_OCR_BUDGET_MS, ocrBudgetMs - ocrWaitMs),
     });
     imageData = fullOcr || imageData;
     for (const b of [imageData?.barcode, ...(imageData?.barcodes || [])].filter(Boolean)) {
@@ -544,22 +576,145 @@ async function runAnalysis(payload, key, ocrWaitMs) {
   return result;
 }
 
+/**
+ * Fast tier for listing pages: scores many products from their page data alone
+ * (no pack-image OCR), so every card on screen gets a score within seconds.
+ * @param {object[]} items product payloads
+ * @returns {Promise<Array<{ asin: string | null, result?: object, error?: string }>>}
+ */
+export async function analyzeBatch(items) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      const item = items[i];
+      const error = validatePayload(item);
+      if (error) {
+        results[i] = { asin: item?.asin ?? null, error };
+        continue;
+      }
+      try {
+        const page = { ...item, productImageBuffers: undefined, forceRefresh: undefined, skipImageOcr: true };
+        results[i] = { asin: item.asin, result: await analyzeProduct(page) };
+      } catch (e) {
+        console.error(e);
+        results[i] = { asin: item.asin, error: 'Analysis failed' };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, items.length) }, worker));
+  return results;
+}
+
+/** @type {Map<string, { id: string, key: string, status: 'queued' | 'running' | 'done' | 'error', result?: object, error?: string, finishedAt?: number }>} */
+const jobs = new Map();
+/** Cache key → job id: identical payloads share one job (results are content-addressed). */
+const jobIdByKey = new Map();
+
+/**
+ * Start a deep analysis (pack-image OCR) in the background.
+ * @param {object} payload
+ * @returns {{ jobId: string, status: string, result?: object, error?: string }}
+ */
+export function submitAnalysisJob(payload) {
+  pruneJobs();
+  const key = cacheKey(payload);
+  const same = jobs.get(jobIdByKey.get(key));
+  if (same && (same.status === 'queued' || same.status === 'running')) return jobView(same);
+  if (same?.status === 'done' && payload.forceRefresh !== true) return jobView(same);
+  // Refuse up front (HTTP 503) rather than accept a job that cannot get a slot.
+  if (jobs.size >= MAX_JOBS || ocrLimiter.stats().waiting >= JOB_QUEUE.maxQueue) {
+    throw new OcrBusyError();
+  }
+
+  const job = { id: randomUUID(), key, status: 'queued' };
+  jobs.set(job.id, job);
+  jobIdByKey.set(key, job.id);
+  analyzeProduct(payload, {
+    ocrBudgetMs: JOB_OCR_BUDGET_MS,
+    queue: JOB_QUEUE,
+    onStart: () => {
+      job.status = 'running';
+    },
+  })
+    .then((result) => {
+      job.status = 'done';
+      job.result = result;
+    })
+    .catch((e) => {
+      job.status = 'error';
+      job.error = e?.code === 'OCR_BUSY' ? e.message : 'Analysis failed';
+      if (e?.code !== 'OCR_BUSY') console.error(e);
+    })
+    .finally(() => {
+      job.finishedAt = Date.now();
+    });
+  return jobView(job);
+}
+
+/** @param {string} id */
+export function getAnalysisJob(id) {
+  const job = jobs.get(id);
+  return job ? jobView(job) : null;
+}
+
+function jobView(job) {
+  return {
+    jobId: job.id,
+    status: job.status,
+    ...(job.result ? { result: job.result } : {}),
+    ...(job.error ? { error: job.error } : {}),
+  };
+}
+
+function pruneJobs() {
+  const now = Date.now();
+  for (const [id, job] of jobs) {
+    if (job.finishedAt == null || now - job.finishedAt < JOB_TTL_MS) continue;
+    jobs.delete(id);
+    if (jobIdByKey.get(job.key) === id) jobIdByKey.delete(job.key);
+  }
+}
+
 /** Fastify route registration (optional entry: server-fastify.js) */
 export async function registerAnalyzeRoutes(fastify) {
+  const busy = (reply, e) =>
+    reply.code(503).header('Retry-After', String(e.retryAfterSeconds)).send({ error: e.message });
+
   fastify.post('/v1/analyze', async (request, reply) => {
     const err = validatePayload(request.body);
     if (err) return reply.code(400).send({ error: err });
     try {
       return await analyzeProduct(request.body);
     } catch (e) {
-      if (e?.code === 'OCR_BUSY') {
-        return reply
-          .code(503)
-          .header('Retry-After', String(e.retryAfterSeconds))
-          .send({ error: e.message });
-      }
+      if (e?.code === 'OCR_BUSY') return busy(reply, e);
       request.log.error(e);
       return reply.code(500).send({ error: 'Analysis failed' });
     }
+  });
+
+  fastify.post('/v1/analyze/batch', async (request, reply) => {
+    const items = request.body?.items;
+    if (!Array.isArray(items) || !items.length || items.length > MAX_BATCH_ITEMS) {
+      return reply.code(400).send({ error: `items must be an array of 1–${MAX_BATCH_ITEMS} products` });
+    }
+    return { results: await analyzeBatch(items) };
+  });
+
+  fastify.post('/v1/jobs', async (request, reply) => {
+    const err = validatePayload(request.body);
+    if (err) return reply.code(400).send({ error: err });
+    try {
+      return reply.code(202).send(submitAnalysisJob(request.body));
+    } catch (e) {
+      if (e?.code === 'OCR_BUSY') return busy(reply, e);
+      throw e;
+    }
+  });
+
+  fastify.get('/v1/jobs/:id', async (request, reply) => {
+    const job = getAnalysisJob(request.params.id);
+    return job || reply.code(404).send({ error: 'Unknown or expired job' });
   });
 }

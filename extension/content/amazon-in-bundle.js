@@ -9,11 +9,13 @@ function isProductPage() {
 }
 
 // --- extractors/amazon-in.js ---
+// Extractors read the live page by default; listing mode passes a product page
+// fetched in the background (a DOMParser document) as `doc`.
 const ASIN_REGEX = /(?:\/dp\/|\/gp\/product\/)([A-Z0-9]{10})/i;
 
-function queryFirst(selectors) {
+function queryFirst(selectors, doc = document) {
   for (const sel of selectors) {
-    const el = document.querySelector(sel);
+    const el = doc.querySelector(sel);
     if (el) return el;
   }
   return null;
@@ -23,15 +25,15 @@ function normalizeText(text) {
   return (text || '').replace(/\s+/g, ' ').trim();
 }
 
-function extractAsin() {
-  const match = window.location.pathname.match(ASIN_REGEX);
+function extractAsin(doc = document, href = window.location.href) {
+  const match = new URL(href, location.origin).pathname.match(ASIN_REGEX);
   if (match) return match[1].toUpperCase();
-  const meta = document.querySelector('input[name="ASIN"], #ASIN');
+  const meta = doc.querySelector('input[name="ASIN"], #ASIN');
   if (meta && 'value' in meta) return String(meta.value).toUpperCase();
   return '';
 }
 
-function findTitleElement(selectors) {
+function findTitleElement(selectors, doc = document) {
   return queryFirst(
     selectors.title || [
       '#productTitle',
@@ -40,17 +42,18 @@ function findTitleElement(selectors) {
       '#titleSection h1',
       '#centerCol h1',
       'h1.a-size-large',
-    ]
+    ],
+    doc
   );
 }
 
-function extractTitle(selectors) {
-  const el = findTitleElement(selectors);
+function extractTitle(selectors, doc = document) {
+  const el = findTitleElement(selectors, doc);
   return el ? normalizeText(el.textContent) : '';
 }
 
-function extractCategory(selectors) {
-  const root = queryFirst(selectors.breadcrumbs || ['#wayfinding-breadcrumbs_feature_div']);
+function extractCategory(selectors, doc = document) {
+  const root = queryFirst(selectors.breadcrumbs || ['#wayfinding-breadcrumbs_feature_div'], doc);
   if (!root) return '';
   // Prefer the linked crumb trail Amazon shows (Grocery > Snacks > …) — that's
   // the strongest food vs non-food signal on the page.
@@ -82,7 +85,7 @@ function isValidEan13(code) {
   return (10 - (sum % 10)) % 10 === Number(code[12]);
 }
 
-function extractBarcode(selectors) {
+function extractBarcode(selectors, doc = document) {
   const containers = [
     ...(selectors.detailBullets || []),
     ...(selectors.techSpec || []),
@@ -90,7 +93,7 @@ function extractBarcode(selectors) {
   ];
   let blob = '';
   for (const sel of containers) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       blob += '\n' + (el.textContent || '');
     });
   }
@@ -156,12 +159,12 @@ function extractIngredientsFromText(text) {
   return '';
 }
 
-function extractIngredients(selectors) {
+function extractIngredients(selectors, doc = document) {
   const parts = [];
-  const info = queryFirst(selectors.importantInfo || ['#important-information']);
+  const info = queryFirst(selectors.importantInfo || ['#important-information'], doc);
   if (info) parts.push(info.textContent || '');
 
-  document
+  doc
     .querySelectorAll(
       '#feature-bullets li, #productFactsDesktopExpander, #productDescription, #aplus_feature_div'
     )
@@ -173,7 +176,7 @@ function extractIngredients(selectors) {
     });
 
   for (const sel of selectors.productDetails || []) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       parts.push(el.textContent || '');
     });
   }
@@ -619,7 +622,7 @@ function resolveAmazonImageUrl(img) {
   return url && url.startsWith('http') ? url : '';
 }
 
-function extractProductImages() {
+function extractProductImages(doc = document) {
   /** @type {Map<string, { url: string, alt: string, priority?: number, score: number, galleryIndex?: number }>} */
   const byImageId = new Map();
 
@@ -649,7 +652,7 @@ function extractProductImages() {
   // opens. colorImages / hiRes in page scripts still list the full gallery.
   let colorIdx = 0;
   try {
-    const html = document.documentElement?.innerHTML || '';
+    const html = doc.documentElement?.innerHTML || '';
     const hiResRe = /"hiRes"\s*:\s*"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/g;
     let m;
     while ((m = hiResRe.exec(html)) && colorIdx < 40) {
@@ -666,7 +669,7 @@ function extractProductImages() {
   }
 
   let thumbIndex = 0;
-  document.querySelectorAll('#altImages li').forEach((li) => {
+  doc.querySelectorAll('#altImages li').forEach((li) => {
     const img = li.querySelector('img');
     if (!img) return;
     const url = resolveAmazonImageUrl(img);
@@ -675,7 +678,7 @@ function extractProductImages() {
     thumbIndex += 1;
   });
 
-  document
+  doc
     .querySelectorAll(
       '#imageBlock img, #imgBlkFront, #imgTagWrapperId img, #ivImagesTab img, .imageThumbnail img'
     )
@@ -687,7 +690,7 @@ function extractProductImages() {
     });
 
   // A+ / below-fold marketing blocks often carry the only nutrition infographic.
-  document
+  doc
     .querySelectorAll('#aplus_feature_div img, #productDescription img')
     .forEach((img) => {
       const url = resolveAmazonImageUrl(img);
@@ -697,7 +700,7 @@ function extractProductImages() {
       }
     });
 
-  const landing = document.querySelector('#landingImage, #imgBlkFront');
+  const landing = doc.querySelector('#landingImage, #imgBlkFront');
   const landingUrl = landing ? resolveAmazonImageUrl(landing) : '';
   if (landingUrl) {
     const landingAlt = (landing?.alt || '').trim() || 'Main product image';
@@ -725,7 +728,7 @@ function extractProductImages() {
   }));
 }
 
-function extractNutritionPageText(selectors) {
+function extractNutritionPageText(selectors, doc = document) {
   const keywords = selectors.nutritionKeywords || ['nutrition'];
   let blob = '';
 
@@ -739,14 +742,14 @@ function extractNutritionPageText(selectors) {
     }
   };
 
-  document.querySelectorAll('table').forEach((table) => addIfNutrition(table.textContent || ''));
-  document
+  doc.querySelectorAll('table').forEach((table) => addIfNutrition(table.textContent || ''));
+  doc
     .querySelectorAll(
       '#important-information, #productDetails_feature_div, #aplus_feature_div, #productDescription, #productFactsDesktopExpander'
     )
     .forEach((el) => addIfNutrition(el.textContent || ''));
 
-  document.querySelectorAll('h1, h2, h3, h4, h5, strong, b, span').forEach((el) => {
+  doc.querySelectorAll('h1, h2, h3, h4, h5, strong, b, span').forEach((el) => {
     if (!/nutrition|nutritional/i.test(el.textContent || '')) return;
     const block = el.closest('div, section, table, li') || el.parentElement;
     if (block) addIfNutrition(block.textContent || '');
@@ -755,17 +758,17 @@ function extractNutritionPageText(selectors) {
   return blob.trim().slice(0, 12000);
 }
 
-function extractNutrition(selectors) {
-  const blob = extractNutritionPageText(selectors);
+function extractNutrition(selectors, doc = document) {
+  const blob = extractNutritionPageText(selectors, doc);
   const parsed = parseNutritionTable(blob);
   return Object.keys(parsed).filter((k) => k !== 'per' && parsed[k] != null).length > 0
     ? parsed
     : null;
 }
 
-function extractMaterials(selectors) {
+function extractMaterials(selectors, doc = document) {
   const parts = [];
-  const titleEl = findTitleElement(selectors);
+  const titleEl = findTitleElement(selectors, doc);
   if (titleEl) parts.push(titleEl.textContent || '');
 
   const containers = [
@@ -774,12 +777,12 @@ function extractMaterials(selectors) {
     ...(selectors.productDetails || []),
   ];
   for (const sel of containers) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       parts.push(el.textContent || '');
     });
   }
 
-  document.querySelectorAll('#feature-bullets li').forEach((el) => {
+  doc.querySelectorAll('#feature-bullets li').forEach((el) => {
     const t = (el.textContent || '').toLowerCase();
     if (/material|fabric|composition|cotton|polyester|leather|wood|metal|plastic|nylon|wool|linen|hemp|acrylic|spandex|silicone|steel|glass|rubber/.test(t)) {
       parts.push(el.textContent || '');
@@ -803,8 +806,8 @@ function extractMaterials(selectors) {
   return normalizeText(labeled || blob).slice(0, 4000);
 }
 
-function extractPackWeight(selectors) {
-  const title = extractTitle(selectors);
+function extractPackWeight(selectors, doc = document) {
+  const title = extractTitle(selectors, doc);
   const fromTitle = title.match(/\b(\d+(?:\.\d+)?)\s*(?:g|gm|gram|grams|kg|ml|l)\b/i);
   if (fromTitle) {
     let n = parseFloat(fromTitle[1]);
@@ -819,7 +822,7 @@ function extractPackWeight(selectors) {
     ...(selectors.productDetails || []),
     '#productOverview_feature_div',
   ]) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       blob += '\n' + (el.textContent || '');
     });
   }
@@ -2241,26 +2244,34 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
   return buffers.length ? buffers : undefined;
 }
 
-function buildPayload(selectorRegistry) {
-  const asin = extractAsin();
+/**
+ * @param {object} selectorRegistry
+ * @param {Document} [doc] page to read — listing mode passes a fetched product page
+ * @param {string} [href] that page's URL
+ */
+function buildPayload(selectorRegistry, doc = document, href = window.location.href) {
+  const asin = extractAsin(doc, href);
   if (!asin) return null;
 
-  const title = extractTitle(selectorRegistry);
-  const category = extractCategory(selectorRegistry);
-  const ingredientsText = extractIngredients(selectorRegistry);
-  const nutrition = extractNutrition(selectorRegistry);
-  const nutritionPageText = extractNutritionPageText(selectorRegistry) || undefined;
-  const barcode = extractBarcode(selectorRegistry);
-  const materialsText = extractMaterials(selectorRegistry);
-  const packWeightG = extractPackWeight(selectorRegistry);
-  const productImages = extractProductImages();
-  const selectedImageUrl = getActiveGalleryImageUrl() || undefined;
+  const title = extractTitle(selectorRegistry, doc);
+  const category = extractCategory(selectorRegistry, doc);
+  const ingredientsText = extractIngredients(selectorRegistry, doc);
+  const nutrition = extractNutrition(selectorRegistry, doc);
+  const nutritionPageText = extractNutritionPageText(selectorRegistry, doc) || undefined;
+  const barcode = extractBarcode(selectorRegistry, doc);
+  const materialsText = extractMaterials(selectorRegistry, doc);
+  const packWeightG = extractPackWeight(selectorRegistry, doc);
+  // Pack images only feed OCR, which runs for the open product page; a page
+  // fetched for a listing card is scored from its text alone.
+  const live = doc === document;
+  const productImages = live ? extractProductImages(doc) : [];
+  const selectedImageUrl = live ? getActiveGalleryImageUrl() : '';
   const rawHints = extractRawHints(ingredientsText, nutrition, materialsText);
 
   return {
     retailer: 'amazon_in',
     asin,
-    url: window.location.href,
+    url: href,
     title,
     category,
     barcode: barcode || undefined,
@@ -2420,30 +2431,12 @@ function ensureBadge() {
       return;
     }
 
-    // Port connect runs in the same user-gesture turn as the click (reliable panel open).
-    try {
-      chrome.runtime.connect({ name: 'ecohealth-open-panel' });
-    } catch (err) {
-      console.warn('[EcoHealth] panel connect', err);
-    }
-
-    chrome.runtime.sendMessage(
-      {
-        type: 'OPEN_PANEL',
-        asin: lastAnalysis.payload?.asin,
-        result: lastAnalysis.result,
-        payload: lastAnalysis.payload,
-      },
-      (response) => {
-        if (chrome.runtime.lastError) {
-          console.warn('[EcoHealth] open panel:', chrome.runtime.lastError.message);
-          return;
-        }
-        if (response && !response.ok) {
-          console.warn('[EcoHealth] open panel failed:', response.error);
-        }
-      }
-    );
+    openPanelFromPage({
+      asin: lastAnalysis.payload?.asin,
+      result: lastAnalysis.result,
+      payload: lastAnalysis.payload,
+      view: 'detail',
+    });
   });
 
   if (title.parentElement) {
@@ -2590,6 +2583,46 @@ async function requestAnalysisWithRetry(payload, forceRefresh = false) {
   return result;
 }
 
+/** Longest a product page waits for its pack-label read. */
+const DEEP_ANALYSIS_MAX_MS = 6 * 60_000;
+
+/**
+ * Pack-image OCR runs as a server job that is polled, so a slow host finishes
+ * reading the label instead of being cut off at the request timeout (which
+ * left "insufficient data").
+ * @param {object} payload
+ * @param {{ publish?: boolean }} [opts] publish: false keeps it provisional
+ */
+async function requestDeepAnalysis(payload, opts = {}) {
+  const publish = opts.publish !== false;
+  const submitted = await sendRuntimeMessage({ type: 'SUBMIT_DEEP_ANALYSIS', payload, publish });
+  if (submitted?.unsupported) {
+    // Backend without jobs: one request, within the old time limit.
+    return Promise.race([
+      requestAnalysis(payload, true, publish),
+      new Promise((resolve) => setTimeout(() => resolve(null), 28_000)),
+    ]);
+  }
+  if (submitted?.busy) console.warn('[EcoHealth] server busy reading other labels — keeping page-only result');
+  if (!submitted?.ok || !submitted.job) return null;
+
+  const meta = { asin: payload.asin, title: payload.title, url: payload.url };
+  const deadline = Date.now() + DEEP_ANALYSIS_MAX_MS;
+  let job = submitted.job;
+  let delay = 2000;
+  while (job.status === 'queued' || job.status === 'running') {
+    // Navigated to another product: the badge no longer shows this one.
+    if (Date.now() > deadline || extractAsin() !== payload.asin) return null;
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(5000, delay + 500);
+    const polled = await sendRuntimeMessage({ type: 'POLL_DEEP_ANALYSIS', jobId: job.jobId, meta, publish });
+    if (!polled?.ok || !polled.job) return null;
+    job = polled.job;
+  }
+  if (job.status !== 'done') console.warn('[EcoHealth] label read failed:', job.error);
+  return job.status === 'done' ? job.result : null;
+}
+
 async function run(options = {}) {
   if (analysisRunning) {
     console.info('[EcoHealth] analysis already running — skipping duplicate run');
@@ -2653,16 +2686,16 @@ async function runAnalysis(forceRefresh) {
     console.info('[EcoHealth] skipping gallery OCR for non-food listing');
   }
 
-  /** @type {Array<object> | undefined} */
-  let triageResults;
-  if (fetchOcrImages && (payload.productImages || []).length) {
-    triageResults = await triageGalleryImages(payload.productImages || []);
-    const clientBc = await detectClientBarcodeFromTriage(triageResults);
-    if (clientBc) {
-      payload.clientDetectedBarcode = clientBc;
-      if (!payload.barcode) payload.barcode = clientBc;
-    }
-  }
+  // Gallery triage downloads and inspects every gallery image (~10 s); only
+  // the label read and the pack-barcode lookup need it, so the page-text score
+  // goes first instead of waiting behind it.
+  const triagePromise =
+    fetchOcrImages && (payload.productImages || []).length
+      ? triageGalleryImages(payload.productImages || []).catch((e) => {
+          console.warn('[EcoHealth] gallery triage failed', e);
+          return undefined;
+        })
+      : null;
 
   const richPageData =
     payload.rawHints?.hasNutrition &&
@@ -2687,6 +2720,22 @@ async function runAnalysis(forceRefresh) {
   }
   if (result?.enrichment?.offMatched) {
     console.info('[EcoHealth] OFF hit (page barcode):', result.enrichment.barcode);
+  }
+  if (result) {
+    lastAnalysis = { result, payload };
+    updateBadge(result, fetchOcrImages && !richPageData && !isGoodEnoughResult(result) ? 'refining' : 'done');
+  }
+
+  /** @type {Array<object> | undefined} */
+  const triageResults = triagePromise ? await triagePromise : undefined;
+  const clientBc = triageResults ? await detectClientBarcodeFromTriage(triageResults) : null;
+  if (clientBc) {
+    payload.clientDetectedBarcode = clientBc;
+    if (!payload.barcode) payload.barcode = clientBc;
+    // A pack barcode can complete the score from Open Food Facts, without OCR.
+    if (!isGoodEnoughResult(result)) {
+      result = (await requestAnalysis(stripImagesForQuickAnalyze(payload), false)) || result;
+    }
   }
 
   const phase1Result = result;
@@ -2732,10 +2781,10 @@ async function runAnalysis(forceRefresh) {
           payload.productImageBuffers.map((b) => amazonImageId(b.url)).filter(Boolean).join(', ')
         );
       }
-      const phase2Result = await Promise.race([
-        requestAnalysisWithRetry(payload, true),
-        new Promise((resolve) => setTimeout(() => resolve(null), 95_000)),
-      ]);
+      // A manual retry also makes the server re-read the label.
+      if (forceRefresh) payload.forceRefresh = true;
+      const phase2Result = await requestDeepAnalysis(payload);
+      delete payload.forceRefresh;
       if (phase2Result) {
         result = phase2Result;
         if (result?.enrichment?.offMatched) {
@@ -2752,7 +2801,7 @@ async function runAnalysis(forceRefresh) {
           );
         }
       } else {
-        console.warn('[EcoHealth] image pass timed out — keeping page-only result');
+        console.warn('[EcoHealth] label read did not finish — keeping page-only result');
         result = phase1Result;
       }
     } catch (e) {
@@ -2787,7 +2836,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     lastAnalysis.result = msg.result;
     updateBadge(msg.result);
   }
-  if (msg.type === 'FORCE_REFRESH_ANALYSIS') {
+  if (msg.type === 'FORCE_REFRESH_ANALYSIS' && isProductPage()) {
     console.info('[EcoHealth] panel refresh — re-analyzing from scratch (bypass cache)');
     updateBadge(null, 'loading');
     run({ forceRefresh: true });
@@ -2892,7 +2941,7 @@ function startLandingImageWatcher(selectors) {
       }
 
       // Provisional: don't overwrite the panel until the quality guard accepts it.
-      const result = await requestAnalysis(freshPayload, true, false);
+      const result = await requestDeepAnalysis(freshPayload, { publish: false });
       if (result) {
         if (!shouldAcceptGalleryReanalysis(lastAnalysis.result, result)) {
           console.info(
@@ -3012,25 +3061,534 @@ function startLandingImageWatcher(selectors) {
   );
 }
 
+// --- listing.js ---
+/**
+ * Listing pages (search results, category grids): every product card on screen
+ * gets a score, so products can be compared without opening each one. A card's
+ * product page is fetched in the background and scored from its text
+ * (ingredients, category, materials) by the backend's batch route; pack images
+ * are only read (OCR) for a product page the user opens.
+ */
+const LISTING_CARD_SELECTOR =
+  'div[data-component-type="s-search-result"][data-asin], div.s-result-item[data-asin]';
+const LISTING_PAGE_PATH = /^\/(?:s|b|gp\/browse|gp\/bestsellers|gp\/new-releases)(?:\/|$)/;
+const LISTING_FETCH_CONCURRENCY = 4;
+/**
+ * Everything the scorer reads (crumbs, title, bullets, important information,
+ * product details) sits above the reviews; stopping the download there skips
+ * about a third of a 2 MB product page.
+ */
+const LISTING_PAGE_STOP_MARKER = 'id="customerReviews"';
+const LISTING_BATCH_SIZE = 8;
+const LISTING_BATCH_DELAY_MS = 300;
+/** Pause background page loads this long after Amazon answers with a robot check. */
+const LISTING_THROTTLE_BACKOFF_MS = 5 * 60_000;
+
+class ListingThrottledError extends Error {}
+
+/**
+ * @typedef {{
+ *   asin: string,
+ *   els: Set<Element>,
+ *   title: string,
+ *   thumb: string,
+ *   url: string,
+ *   state: 'new' | 'waiting' | 'queued' | 'paused' | 'scoring' | 'done' | 'failed',
+ *   result?: object | null,
+ * }} ListingCard
+ */
+
+const listing = {
+  /** @type {Map<string, ListingCard>} */
+  cards: new Map(),
+  /** @type {ListingCard[]} cards waiting for their product page */
+  fetchQueue: [],
+  activeFetches: 0,
+  /** @type {object[]} payloads waiting to be sent as a batch */
+  pending: [],
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  batchTimer: undefined,
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  summaryTimer: undefined,
+  pausedUntil: 0,
+  /** @type {IntersectionObserver | null} cards are fetched once near the viewport */
+  visibility: null,
+  started: false,
+  /** Last summary sent to the panel. */
+  lastSummary: '',
+};
+
+/** @param {object} message */
+function sendRuntimeMessage(message) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(message, (response) => {
+        resolve(chrome.runtime.lastError ? null : response ?? null);
+      });
+    } catch {
+      // Extension reloaded: this content script is orphaned.
+      resolve(null);
+    }
+  });
+}
+
+function startListingMode() {
+  if (!document.querySelector(LISTING_CARD_SELECTOR) && !LISTING_PAGE_PATH.test(location.pathname)) {
+    console.info('[EcoHealth] skipped — no product listing on', location.pathname);
+    return;
+  }
+  if (!listing.started) {
+    listing.started = true;
+    console.info('[EcoHealth] listing mode — scoring product cards on screen');
+    listing.visibility = new IntersectionObserver(onListingCardsVisible, { rootMargin: '300px 0px' });
+    // Results re-render in place (filters, sort, infinite scroll).
+    let scanTimer;
+    new MutationObserver(() => {
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(scanListing, 400);
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+  scanListing();
+}
+
+function scanListing() {
+  /** @type {ListingCard[]} */
+  const discovered = [];
+  for (const card of listing.cards.values()) {
+    for (const el of card.els) {
+      if (el.isConnected) continue;
+      card.els.delete(el);
+      listing.visibility?.unobserve(el);
+    }
+  }
+  for (const el of document.querySelectorAll(LISTING_CARD_SELECTOR)) {
+    const asin = (el.getAttribute('data-asin') || '').toUpperCase();
+    if (!/^[A-Z0-9]{10}$/.test(asin)) continue;
+    let card = listing.cards.get(asin);
+    if (!card) {
+      card = {
+        asin,
+        els: new Set(),
+        title: listingCardTitle(el),
+        thumb: listingCardThumb(el),
+        url: listingCardUrl(el, asin),
+        state: 'new',
+      };
+      listing.cards.set(asin, card);
+      discovered.push(card);
+    }
+    if (card.els.has(el)) continue;
+    card.els.add(el);
+    if (card.state === 'waiting') listing.visibility?.observe(el);
+    renderListingCard(card);
+  }
+  if (discovered.length) loadStoredListingResults(discovered);
+  scheduleListingSummary();
+}
+
+/** @param {Element} el */
+function listingCardTitle(el) {
+  // Grid cards put the brand and the product name in separate headings.
+  const headings = [...el.querySelectorAll('h2')].map((h) => normalizeText(h.textContent));
+  const title = headings.sort((a, b) => b.length - a.length)[0] || el.querySelector('img.s-image')?.getAttribute('alt') || '';
+  return normalizeText(title).slice(0, 200);
+}
+
+/** @param {Element} el */
+function listingCardThumb(el) {
+  const img = el.querySelector('img.s-image');
+  return img?.currentSrc || img?.getAttribute('src') || '';
+}
+
+/**
+ * The card's product page, keeping the variant (th/psc) and Amazon Fresh
+ * (almBrandId/fpw) parameters the card links with; sponsored cards link
+ * through /sspa/click?url=….
+ * @param {Element} el
+ * @param {string} asin
+ */
+function listingCardUrl(el, asin) {
+  const url = new URL(`/dp/${asin}`, location.origin);
+  try {
+    const href = new URL(el.querySelector(`a[href*="${asin}"]`)?.getAttribute('href') || '', location.origin);
+    const inner = href.searchParams.get('url');
+    const target = inner ? new URL(inner, location.origin) : href;
+    for (const param of ['th', 'psc', 'almBrandId', 'fpw']) {
+      const value = target.searchParams.get(param);
+      if (value) url.searchParams.set(param, value);
+    }
+  } catch {
+    /* plain /dp/ URL */
+  }
+  return url.href;
+}
+
+/**
+ * Cards scored before (here or on their product page) render at once.
+ * @param {ListingCard[]} cards
+ */
+async function loadStoredListingResults(cards) {
+  const response = await sendRuntimeMessage({
+    type: 'GET_LISTING_CACHE',
+    asins: cards.map((c) => c.asin),
+  });
+  const stored = response?.results || {};
+  for (const card of cards) {
+    if (stored[card.asin]) {
+      card.result = stored[card.asin];
+      card.state = 'done';
+    } else {
+      card.state = 'waiting';
+      for (const el of card.els) listing.visibility?.observe(el);
+    }
+    renderListingCard(card);
+  }
+  scheduleListingSummary();
+}
+
+/** @param {IntersectionObserverEntry[]} entries */
+function onListingCardsVisible(entries) {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const card = listing.cards.get((entry.target.getAttribute('data-asin') || '').toUpperCase());
+    if (!card || card.state !== 'waiting') continue;
+    for (const el of card.els) listing.visibility?.unobserve(el);
+    queueListingCard(card);
+  }
+  pumpListingFetches();
+}
+
+/** @param {ListingCard} card */
+function queueListingCard(card) {
+  card.state = Date.now() < listing.pausedUntil ? 'paused' : 'queued';
+  listing.fetchQueue.push(card);
+  renderListingCard(card);
+}
+
+function pumpListingFetches() {
+  if (Date.now() < listing.pausedUntil) return;
+  while (listing.activeFetches < LISTING_FETCH_CONCURRENCY && listing.fetchQueue.length) {
+    const card = /** @type {ListingCard} */ (listing.fetchQueue.shift());
+    listing.activeFetches++;
+    fetchListingPayload(card)
+      .then((payload) => {
+        card.state = 'scoring';
+        listing.pending.push(payload);
+        scheduleListingBatch();
+      })
+      .catch((e) => {
+        if (e instanceof ListingThrottledError) {
+          pauseListingFetches(card);
+          return;
+        }
+        console.warn('[EcoHealth] listing card failed', card.asin, e?.message || e);
+        card.state = 'failed';
+        renderListingCard(card);
+        scheduleListingSummary();
+      })
+      .finally(() => {
+        listing.activeFetches--;
+        pumpListingFetches();
+      });
+  }
+}
+
+/**
+ * Read a card's product page without opening it: fetched (same origin, so the
+ * shopper's region and prices apply) and parsed, never rendered or run.
+ * @param {ListingCard} card
+ */
+async function fetchListingPayload(card) {
+  const res = await fetch(card.url, { credentials: 'include' });
+  if (res.status === 503 || res.status === 429) throw new ListingThrottledError();
+  if (!res.ok) throw new Error(`product page HTTP ${res.status}`);
+  const html = await readUntilMarker(res, LISTING_PAGE_STOP_MARKER);
+  if (html.length < 100_000 && /validateCaptcha|opfcaptcha|api-services-support@amazon/i.test(html)) {
+    throw new ListingThrottledError();
+  }
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const payload = buildPayload(await loadSelectors(), doc, res.url || card.url);
+  if (!payload?.title) throw new Error('no product data on page');
+  // Results map back by the card's ASIN, even if Amazon redirected to a variant.
+  payload.asin = card.asin;
+  return payload;
+}
+
+/**
+ * Response text up to and including `marker`; the rest of the download is
+ * cancelled. The whole body when the marker never appears.
+ * @param {Response} res
+ * @param {string} marker
+ */
+async function readUntilMarker(res, marker) {
+  if (!res.body?.getReader) return res.text();
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let html = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const from = Math.max(0, html.length - marker.length);
+    html += decoder.decode(value, { stream: true });
+    if (html.indexOf(marker, from) !== -1) {
+      reader.cancel().catch(() => {});
+      break;
+    }
+  }
+  return html;
+}
+
+/** @param {ListingCard} card the card whose page load was refused */
+function pauseListingFetches(card) {
+  if (Date.now() >= listing.pausedUntil) {
+    console.warn('[EcoHealth] Amazon is limiting background page loads — pausing listing scores');
+    listing.pausedUntil = Date.now() + LISTING_THROTTLE_BACKOFF_MS;
+    setTimeout(() => {
+      for (const c of listing.fetchQueue) c.state = 'queued';
+      listing.fetchQueue.forEach(renderListingCard);
+      pumpListingFetches();
+    }, LISTING_THROTTLE_BACKOFF_MS);
+  }
+  listing.fetchQueue.unshift(card);
+  for (const c of listing.fetchQueue) c.state = 'paused';
+  listing.fetchQueue.forEach(renderListingCard);
+}
+
+function scheduleListingBatch() {
+  clearTimeout(listing.batchTimer);
+  if (listing.pending.length >= LISTING_BATCH_SIZE) flushListingBatch();
+  else listing.batchTimer = setTimeout(flushListingBatch, LISTING_BATCH_DELAY_MS);
+}
+
+function flushListingBatch() {
+  clearTimeout(listing.batchTimer);
+  while (listing.pending.length) {
+    sendListingBatch(listing.pending.splice(0, LISTING_BATCH_SIZE));
+  }
+}
+
+/** @param {object[]} payloads */
+async function sendListingBatch(payloads) {
+  const response = await sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads });
+  const byAsin = new Map((response?.results || []).map((r) => [r.asin, r.result]));
+  for (const payload of payloads) {
+    const card = listing.cards.get(payload.asin);
+    if (!card) continue;
+    card.result = byAsin.get(payload.asin) || null;
+    card.state = card.result ? 'done' : 'failed';
+    renderListingCard(card);
+  }
+  scheduleListingSummary();
+}
+
+/** @param {object | null | undefined} result */
+function isFoodResult(result) {
+  return Boolean(result?.health) && (result.productType === 'food' || result.productType === 'ambiguous');
+}
+
+/**
+ * The comparable number for a result: health for food, eco otherwise; null
+ * when the data is too thin to rank.
+ * @param {object | null | undefined} result
+ * @returns {{ kind: 'health' | 'eco' | null, score: number | null, grade: string | null }}
+ */
+function comparableScore(result) {
+  if (!result) return { kind: null, score: null, grade: null };
+  if (isFoodResult(result)) {
+    const ok = hasReliableScoreData(result);
+    return { kind: 'health', score: ok ? result.health.total : null, grade: ok ? result.health.grade || null : null };
+  }
+  if (result.eco) {
+    const ok = !result.eco.insufficientData && result.eco.total != null;
+    return { kind: 'eco', score: ok ? result.eco.total : null, grade: ok ? result.eco.grade || null : null };
+  }
+  return { kind: null, score: null, grade: null };
+}
+
+/** @param {ListingCard} card */
+function listingBadgeView(card) {
+  if (card.state === 'done' && card.result) {
+    const shown = displayScore(card.result);
+    const { grade } = comparableScore(card.result);
+    const r = card.result;
+    return {
+      score: shown.score,
+      band: shown.band,
+      label: `${shown.icon} ${shown.label}${grade ? ` · ${grade}` : ''}`,
+      tooltip:
+        r.message || r.health?.rationale?.[0]?.text || r.eco?.rationale?.[0]?.text || 'Open for the full breakdown',
+    };
+  }
+  if (card.state === 'failed') {
+    return { score: '↻', band: 'band-mid', label: '⚠ Tap to retry', tooltip: 'Could not score this product' };
+  }
+  if (card.state === 'paused') {
+    return {
+      score: '⏸',
+      band: 'loading',
+      label: 'Paused',
+      tooltip: 'Amazon is limiting background page loads — scoring resumes in a few minutes.',
+    };
+  }
+  return { score: '…', band: 'loading', label: 'Scoring…', tooltip: 'Reading this product’s page' };
+}
+
+/** @param {ListingCard} card */
+function renderListingCard(card) {
+  const view = listingBadgeView(card);
+  for (const el of card.els) {
+    if (!el.isConnected) continue;
+    let badge = el.querySelector('.ecohealth-card-badge');
+    if (!badge) {
+      badge = createListingBadge(card.asin);
+      const heading = el.querySelector('h2');
+      const anchor = el.querySelector('[data-cy="title-recipe"]') || heading?.closest('a') || heading;
+      if (anchor?.parentElement) anchor.insertAdjacentElement('afterend', badge);
+      else el.prepend(badge);
+    }
+    const circle = badge.querySelector('.ecohealth-score-circle');
+    const label = badge.querySelector('.ecohealth-card-label');
+    if (circle) {
+      circle.textContent = view.score;
+      circle.className = `ecohealth-score-circle ${view.band}`;
+    }
+    if (label) label.textContent = view.label;
+    badge.title = view.tooltip;
+    badge.setAttribute('aria-label', `EcoHealth ${view.label}: ${view.score}. ${view.tooltip}`);
+  }
+}
+
+/** @param {string} asin */
+function createListingBadge(asin) {
+  const badge = document.createElement('button');
+  badge.type = 'button';
+  badge.className = 'ecohealth-card-badge';
+  badge.dataset.asin = asin;
+  badge.innerHTML =
+    '<span class="ecohealth-score-circle loading">…</span><span class="ecohealth-card-label">Scoring…</span>';
+  badge.addEventListener('click', onListingBadgeClick);
+  return badge;
+}
+
+/** @param {MouseEvent} e */
+function onListingBadgeClick(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  const card = listing.cards.get(/** @type {HTMLElement} */ (e.currentTarget).dataset.asin || '');
+  if (!card) return;
+  if (card.state === 'failed') {
+    queueListingCard(card);
+    pumpListingFetches();
+    return;
+  }
+  if (card.state !== 'done' || !card.result) {
+    openPanelFromPage({ view: 'compare' });
+    return;
+  }
+  openPanelFromPage({
+    asin: card.asin,
+    result: card.result,
+    payload: { asin: card.asin, title: card.title, url: card.url },
+    view: 'detail',
+  });
+}
+
+function scheduleListingSummary() {
+  clearTimeout(listing.summaryTimer);
+  listing.summaryTimer = setTimeout(publishListingSummary, 500);
+}
+
+/** Hand the cards on screen to the side panel's compare list. */
+function publishListingSummary() {
+  const cards = [...listing.cards.values()].filter((c) => [...c.els].some((el) => el.isConnected));
+  const items = cards.map((card) => {
+    const { kind, score, grade } = comparableScore(card.result);
+    const r = card.result;
+    return {
+      asin: card.asin,
+      title: card.title,
+      thumb: card.thumb,
+      url: card.url,
+      state: card.state,
+      kind,
+      score,
+      grade,
+      estimated: Boolean(r && (r.estimated || r.health?.estimated || r.eco?.estimated)),
+      fromLabel: r?.enrichment?.nutritionSource === 'label_ocr' || r?.enrichment?.offMatched === true,
+    };
+  });
+  // Scans run after every DOM change — including this pill's own — so only
+  // publish (and touch the DOM) when something changed.
+  const signature = JSON.stringify([location.href, items]);
+  if (signature === listing.lastSummary) return;
+  listing.lastSummary = signature;
+  sendRuntimeMessage({ type: 'LISTING_UPDATE', url: location.href, items });
+
+  const scored = items.filter((i) => i.score != null).length;
+  let pill = document.getElementById('ecohealth-compare-pill');
+  if (!scored) {
+    pill?.remove();
+    return;
+  }
+  if (!pill) {
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'ecohealth-compare-pill';
+    pill.addEventListener('click', (e) => {
+      e.preventDefault();
+      openPanelFromPage({ view: 'compare' });
+    });
+    document.body.appendChild(pill);
+  }
+  const text = `🌿 Compare ${scored} scored product${scored === 1 ? '' : 's'}`;
+  if (pill.textContent !== text) pill.textContent = text;
+}
+
+/**
+ * Open the side panel. The port connect keeps this inside the click's user
+ * gesture, which chrome.sidePanel.open requires.
+ * @param {{ asin?: string, result?: object, payload?: object, view?: 'detail' | 'compare' }} detail
+ */
+function openPanelFromPage(detail) {
+  try {
+    chrome.runtime.connect({ name: 'ecohealth-open-panel' });
+  } catch (err) {
+    console.warn('[EcoHealth] panel connect', err);
+  }
+  chrome.runtime.sendMessage({ type: 'OPEN_PANEL', ...detail }, (response) => {
+    if (chrome.runtime.lastError) {
+      console.warn('[EcoHealth] open panel:', chrome.runtime.lastError.message);
+      return;
+    }
+    if (response && !response.ok) {
+      console.warn('[EcoHealth] open panel failed:', response.error);
+    }
+  });
+}
+
+function startProductMode() {
+  console.info('[EcoHealth] analyzing product page');
+  // The panel shows this product now, not the listing this tab came from.
+  listing.lastSummary = '';
+  sendRuntimeMessage({ type: 'LISTING_UPDATE', url: location.href, items: [] });
+  run();
+}
+
 function startSpaObserver() {
   if (!document.body) return;
   let lastUrl = location.href;
   const observer = new MutationObserver(() => {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
-      setTimeout(run, 800);
+      setTimeout(() => (isProductPage() ? startProductMode() : startListingMode()), 800);
     }
   });
   observer.observe(document.body, { childList: true, subtree: true });
 }
 
 function boot() {
-  if (!isProductPage()) {
-    console.info('[EcoHealth] skipped — not a product page:', location.pathname);
-    return;
-  }
-  console.info('[EcoHealth] analyzing product page');
-  run();
+  if (isProductPage()) startProductMode();
+  else startListingMode();
   startSpaObserver();
 }
 
