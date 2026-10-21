@@ -102,10 +102,30 @@ function normalizeIngredientToken(token) {
  * @param {{ aliases: string[] }} entry
  */
 function matchesAlias(token, entry) {
+  return (
+    entry.aliases.some((a) => {
+      const alias = a.toLowerCase();
+      if (alias.length < 4) return token === alias;
+      return token.includes(alias);
+    }) || matchesBareInsCode(token, entry)
+  );
+}
+
+/** Additive classes Indian labels put before bare INS codes: "Flavour enhancer (621)". */
+const ADDITIVE_CLASS_RE =
+  /\b(?:flavou?r enhancers?|colou?rs?|preservatives?|antioxidants?|emulsifiers?|stabili[sz]ers?|thickeners?|acidity regulators?|raising agents?|anti-?caking agents?|sweeteners?|humectants?)\b/;
+
+/**
+ * "colour (150d)" carries the code without its "INS"/"E" prefix; match an
+ * entry's INS code then, but only beside an additive class name.
+ * @param {string} token
+ * @param {{ aliases: string[] }} entry
+ */
+function matchesBareInsCode(token, entry) {
+  if (!ADDITIVE_CLASS_RE.test(token)) return false;
   return entry.aliases.some((a) => {
-    const alias = a.toLowerCase();
-    if (alias.length < 4) return token === alias;
-    return token.includes(alias);
+    const code = /^(?:ins|e)\s?(\d{3,4}[a-z]?)$/i.exec(a.trim())?.[1];
+    return code ? new RegExp(`(?:^|[^0-9a-z])${code}(?:[^0-9a-z]|$)`, 'i').test(token) : false;
   });
 }
 
@@ -124,17 +144,14 @@ export function parseIngredientsWithSentiment(ingredientsText) {
     let sentiment = 'neutral';
     let reason;
 
+    // One token can carry several additives ("seasoning (…, flavour enhancer
+    // (621), colour (150d))"); each is flagged once, on its first token.
     for (const red of additivesDb.red) {
-      if (red.ecoOnly) continue;
-      if (matchesAlias(raw, red)) {
-        if (flaggedIds.has(red.id)) {
-          sentiment = 'neutral';
-          break;
-        }
-        flaggedIds.add(red.id);
+      if (red.ecoOnly || flaggedIds.has(red.id) || !matchesAlias(raw, red)) continue;
+      flaggedIds.add(red.id);
+      if (sentiment !== 'bad') {
         sentiment = 'bad';
         reason = red.reason;
-        break;
       }
     }
 
@@ -166,20 +183,20 @@ export function scoreAdditives(ingredientsText) {
 
   for (const ing of ingredients) {
     if (ing.sentiment !== 'bad') continue;
-    const red = additivesDb.red.find(
-      (r) => !r.ecoOnly && r.aliases.some((a) => ing.text.toLowerCase().includes(a))
-    );
-    if (!red || seenFlagIds.has(red.id)) continue;
-    seenFlagIds.add(red.id);
+    const token = ing.text.toLowerCase();
+    for (const red of additivesDb.red) {
+      if (red.ecoOnly || seenFlagIds.has(red.id) || !matchesAlias(token, red)) continue;
+      seenFlagIds.add(red.id);
 
-    const severity = red.severity || 'medium';
-    const sevPenalty = severity === 'high' ? 18 : severity === 'medium' ? 10 : 5;
-    penalty += sevPenalty;
-    flags.push({
-      name: red.aliases[0].replace(/\b\w/g, (c) => c.toUpperCase()),
-      severity,
-      reason: ing.reason || red.reason || 'Flagged additive',
-    });
+      const severity = red.severity || 'medium';
+      const sevPenalty = severity === 'high' ? 18 : severity === 'medium' ? 10 : 5;
+      penalty += sevPenalty;
+      flags.push({
+        name: red.aliases[0].replace(/\b\w/g, (c) => c.toUpperCase()),
+        severity,
+        reason: red.reason || 'Flagged additive',
+      });
+    }
   }
 
   const score = Math.max(0, Math.min(100, 100 - penalty));

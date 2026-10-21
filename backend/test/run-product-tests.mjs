@@ -33,8 +33,10 @@ import { isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
 import { cacheKey } from '../services/cache.js';
 import { createOcrLimiter } from '../services/ocrLimiter.js';
 import { cgroupCpuShare } from '../services/ocrTiming.js';
+import { detectProduce } from '../scoring/produce.js';
 import { analyzeBatch, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
+import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
 
 const LIVE = process.argv.includes('--live');
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -388,6 +390,69 @@ async function runOcrLimiterTests() {
   expect('failed job frees its slot', (await failing.run(async () => 'ok')) === 'ok');
 }
 
+/** Page-text-only estimates (listing pages) must stay physically plausible and comparable. */
+function runEstimateSanityTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`estimates — ${label}`);
+    }
+  };
+  const trailMix = inferNutritionFromIngredients(
+    'Almonds (30%), cashews (25%), raisins (20%), sugar (10%), salt, edible vegetable oil',
+    200
+  );
+  expect('inferred carbs include sugars', trailMix && trailMix.carbs_g >= trailMix.sugar_g);
+  expect(
+    'no inference from one headline percentage',
+    inferNutritionFromIngredients(
+      'Sugar, milk solids (23.5%), cocoa butter, cocoa solids, emulsifiers (442, 476), artificial flavouring substances',
+      50
+    ) === null
+  );
+  expect(
+    'no inference when the quantified part is unknown to the model',
+    inferNutritionFromIngredients('Corn grits (89%), sugar, malt extract, iodised salt, vitamins, minerals', 875) === null
+  );
+
+  const flagged = scoreAdditives(
+    'Potato (55%), palmolein oil, seasoning (sugar, salt, flavour enhancer (621), colour (150d)), antioxidant (319)'
+  ).flags.map((f) => f.name);
+  expect('bare INS 621 after "flavour enhancer" is MSG', flagged.includes('Monosodium Glutamate'));
+  expect('second additive in one token is flagged too', flagged.includes('Ammonia Caramel'));
+  expect('bare INS 319 after "antioxidant" is TBHQ', flagged.includes('Tbhq'));
+  expect(
+    'bare numbers without an additive class are ignored',
+    scoreAdditives('Wheat flour (atta) 621 g, water, salt').flags.length === 0
+  );
+}
+
+/** Snacks named after their produce ("Aloo Bhujia") must not score as fresh vegetables. */
+function runProduceDetectionTests() {
+  const snackIngredients = 'Potato, gram flour, edible vegetable oil, moth bean flour, salt, spices';
+  const cases = [
+    ['fresh onion', { title: 'Fresh Onion, 1kg', category: 'Fresh Vegetables' }, true],
+    ['fresh potato', { title: 'Fresh Potato (Aloo), 1 kg' }, true],
+    ['single-item ingredient list', { title: 'Fresh Tomato - Hybrid, 500 g', ingredientsText: 'Tomato' }, true],
+    ['fresh curry leaves', { title: 'Fresh Curry Leaves, 100 g' }, true],
+    ['water chestnut', { title: 'Fresh Water Chestnut (Singhara), 500 g' }, true],
+    ['aloo bhujia by title', { title: "Haldiram's Nagpur Aloo Bhujia, 1kg" }, false],
+    ['potato snack by ingredients', { title: 'Haldiram Aloo Lachha 400g', ingredientsText: snackIngredients }, false],
+    ['french fries', { title: 'McCain French Fries, 750g' }, false],
+    ['tomato soup', { title: 'Knorr Classic Thick Tomato Soup, 53 g' }, false],
+    ['coconut water', { title: 'Paper Boat Coconut Water, 200 ml' }, false],
+  ];
+  for (const [label, payload, expected] of cases) {
+    const actual = detectProduce(payload).isProduce;
+    if (actual === expected) passed++;
+    else {
+      failed++;
+      failures.push(`produce detection — ${label}: got ${actual}, expected ${expected}`);
+    }
+  }
+}
+
 /** OCR windows stretch by the container's CPU quota (Render free tier: 0.1 CPU). */
 function runCpuShareTests() {
   const reader = (files) => (path) => {
@@ -688,6 +753,8 @@ runImageHostAllowlistTests();
 runResultBarcodeTests();
 runCacheKeyTests();
 runCorsPolicyTests();
+runProduceDetectionTests();
+runEstimateSanityTests();
 runCpuShareTests();
 await runOcrLimiterTests();
 await runBatchAndJobTests();

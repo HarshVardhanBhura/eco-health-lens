@@ -32,6 +32,9 @@ export function parseIngredientParts(ingredientsText) {
   });
 }
 
+/** Share of the recipe that must be quantified and known before macros are inferred. */
+const MIN_RECOGNIZED_PERCENT = 50;
+
 /**
  * @param {Array<{ name: string, percent: number | null }>} parts
  * @returns {Record<string, number> | null}
@@ -44,11 +47,14 @@ function estimatePer100g(parts) {
   let carbsPct = 0;
   let proteinPct = 0;
   let accounted = 0;
+  /** Declared % of ingredients whose composition this model knows. */
+  let recognized = 0;
 
   for (let i = 0; i < parts.length; i++) {
     const { name, percent } = parts[i];
     if (percent == null) continue;
     accounted += percent;
+    recognized += percent;
 
     if (/^sugar\b/.test(name) || name === 'sugar') sugarPct += percent;
     else if (/cocoa butter|butteroil/.test(name)) fatPct += percent * 0.99;
@@ -66,7 +72,14 @@ function estimatePer100g(parts) {
     else if (/salt|sodium/.test(name)) {
       /* trace */
     } else if (/protein|whey|soy/.test(name)) proteinPct += percent * 0.8;
+    else recognized -= percent;
   }
+
+  // Labels usually quantify one or two headline ingredients, and anything this
+  // model can't place (potato, corn grits, gram flour…) would count as zero
+  // macros — "Corn grits (89%)" read as 32 kcal. Below half the recipe the
+  // category's typical values are the better estimate, so decline.
+  if (recognized < MIN_RECOGNIZED_PERCENT) return null;
 
   const first = parts[0];
   if (first && /^sugar\b/.test(first.name) && first.percent == null && accounted < 95) {
@@ -94,11 +107,12 @@ function estimatePer100g(parts) {
 
   const sugar_g = Math.round(Math.min(85, sugarPct) * 10) / 10;
   const fat_g = Math.round(Math.min(70, fatPct) * 10) / 10;
-  const carbs_g = Math.round(Math.min(80, carbsPct + sugarPct * 0.15) * 10) / 10;
+  // Total carbohydrate includes the sugars (a label can never show more sugar than carbs).
+  const carbs_g = Math.round(Math.min(90, carbsPct + sugar_g) * 10) / 10;
   const protein_g = Math.round(Math.min(25, proteinPct + 1.5) * 10) / 10;
   const saturated_fat_g = Math.round(fat_g * 0.55 * 10) / 10;
   const fiber_g = Math.round(Math.min(15, carbsPct * 0.1) * 10) / 10;
-  const energy_kcal = Math.round(sugar_g * 4 + fat_g * 9 + carbs_g * 4 + protein_g * 4);
+  const energy_kcal = Math.round(fat_g * 9 + carbs_g * 4 + protein_g * 4);
 
   if (sugar_g + fat_g + carbs_g < 8) return null;
 

@@ -95,6 +95,18 @@
       "aliases": ["sodium metabisulphite", "sodium metabisulfite", "e223"],
       "severity": "medium",
       "reason": "Sulphite preservative — sensitivity risk"
+    },
+    {
+      "id": "tbhq",
+      "aliases": ["tbhq", "tertiary butylhydroquinone", "tert-butylhydroquinone", "ins 319", "e319"],
+      "severity": "medium",
+      "reason": "Synthetic antioxidant TBHQ (INS 319) — common in fried snacks; limit intake"
+    },
+    {
+      "id": "caramel_iv",
+      "aliases": ["ammonia caramel", "sulphite ammonia caramel", "ins 150d", "e150d", "ins 150c", "e150c"],
+      "severity": "low",
+      "reason": "Ammonia-process caramel colour (INS 150c/150d)"
     }
   ],
   "green": [

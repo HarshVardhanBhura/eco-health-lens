@@ -76,6 +76,11 @@ function computeConfidence(merged, sources) {
   const hasIngredients = (merged.ingredientsText || '').length > 10;
   const richIngredients = hasRichIngredientList(merged.ingredientsText || '');
 
+  // Nutrition guessed from the ingredient list fills every core field, but it
+  // is an estimate — never "high".
+  if (hasInferredNutrition && !hasOff && !hasImageNutrition) {
+    return richIngredients ? 'medium' : 'low';
+  }
   // Sparse OFF stubs (energy+fat only) must not look "medium/high".
   if (hasOff && hasCore && hasIngredients) return 'high';
   if ((hasImageNutrition || hasCore) && hasIngredients) return 'high';
