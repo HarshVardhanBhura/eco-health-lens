@@ -256,6 +256,19 @@ function pickBestBarcode(barcodesFound) {
 }
 
 /**
+ * Barcode for the OCR result: the best one read from the label text, else the
+ * single barcode the per-flavour nutrition blocks agree on.
+ * @param {Set<string>} barcodesFound
+ * @param {Array<{ barcode?: string | null }>} variantBlocks
+ */
+export function pickResultBarcode(barcodesFound, variantBlocks) {
+  const fromText = pickBestBarcode(barcodesFound);
+  if (fromText) return fromText;
+  const fromBlocks = new Set(variantBlocks.map((b) => b.barcode).filter(Boolean));
+  return fromBlocks.size === 1 ? [...fromBlocks][0] : null;
+}
+
+/**
  * @param {object} state
  * @param {string | null} selectedImageId
  * @param {boolean} selectedOnly
@@ -930,8 +943,6 @@ export async function extractFromProductImages(images, options = {}) {
       ingredientsText = combinedIng;
     }
 
-    const barcode = pickBestBarcode(barcodesFound);
-
     if (ocrAttempts > 0 && ocrSuccess === 0) {
       console.warn('[EcoHealth] OCR: no images could be read — using alt text only');
       const altOnly = extractFromImageAltsOnly(ranked);
@@ -962,11 +973,7 @@ export async function extractFromProductImages(images, options = {}) {
       ]);
     }
 
-    const barcodes = new Set();
-    for (const b of variantBlocks) {
-      if (b.barcode) barcodes.add(b.barcode);
-    }
-    if (!barcode && barcodes.size === 1) barcode = [...barcodes][0];
+    const barcode = pickResultBarcode(barcodesFound, variantBlocks);
 
     const labelPackDetected =
       hasPackLabelSection(combinedText) &&

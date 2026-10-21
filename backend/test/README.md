@@ -44,6 +44,14 @@ Notes:
 
 - `expected` values are `[value, tolerance]` pairs, or `{ "min": n, "max": n }`
   bounds.
+- Optional per-sample checks for garbled labels:
+  - `"parsers": ["table", "best"]` runs the sample through `parseNutritionTable`
+    (the default) and/or `parseBestNutritionBlock` (what the OCR pipeline uses).
+  - `"absent": ["energy_kcal", ...]` — fields the OCR did not read, which must
+    come back empty rather than invented. `expected` may be `{}` when nothing on
+    the read is trustworthy (the parser may then return null).
+  - `"labelAccepted": false` — merging this read must not make it the pack's
+    nutrition (it can't be verified).
 - The most valuable `ocrSamples` are **real Tesseract outputs** (misreads and
   all), captured once and frozen — they test the repair heuristics against what
   OCR actually produces, not what we wish it produced. Capture one with:
@@ -77,3 +85,4 @@ Notes:
 | `bingo-chilli-sprinkled.json` | No OCR-able table (small/curved back-of-pack, undecodable pack barcode) — scores purely via dedicated EAN slide → Open Food Facts (grade E). Guards the barcode-only path. |
 | `urban-platter-wheat-gluten-500g.json` | High-protein concentrate (75g/100g), barcode → OFF match (`701098222205`), g→9 protein misread (759→75) |
 | `urban-platter-wheat-gluten-1kg.json` | Same concentrate label via pack OCR (barcode `701098222212` **not** in OFF), white-label BOP live image `71dDdI6gIwL` |
+| `urban-platter-seasoning-dark-panel-ocr.json` | Real Tesseract reads of the Urban Platter seasoning's dark nutrition panel, where the Energy/Total Fat rows have no digits and decimals are dropped (314 for 31.4): no energy or fat may be invented (was 378–414 kcal from misread macros, fat from the next row or from "Serving size 10"), and the read is not used as the pack's nutrition |

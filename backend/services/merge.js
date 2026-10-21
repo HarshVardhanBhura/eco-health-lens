@@ -11,6 +11,7 @@ import {
   hasCoreNutritionForScore,
   isRealNutriscoreGrade,
   extractSaturatedFatRange,
+  hasDroppedDecimalEvidence,
 } from '../scoring/nutritionParse.js';
 import { sanitizeIngredientsText } from '../scoring/ingredients.js';
 import { extractFromProductImages } from './imageOcr.js';
@@ -209,6 +210,10 @@ function applyImageExtraction(merged, sources, imageData) {
   } else if (
     imgNutrition &&
     imgFields >= 2 &&
+    // With no energy to cross-check them, readings from a table that is
+    // dropping decimal points are ambiguous (protein "63" could be 6.3), so
+    // such a partial read isn't used as the pack's nutrition.
+    (imgNutrition.energy_kcal != null || !hasDroppedDecimalEvidence(imgNutrition, labelText)) &&
     (merged.nutritionInferred ||
       !hasLabelNutrition(merged.nutrition) ||
       imgFields > mergedFields ||

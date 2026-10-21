@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assessNutritionCoherence,
+  parseBestNutritionBlock,
   parseNutritionTable,
 } from '../scoring/nutritionParse.js';
 import { scoreAdditives } from '../scoring/ingredients.js';
@@ -27,7 +28,7 @@ import {
 } from '../services/labelOcr.js';
 import { createMemoizedOcrWorker, createOcrMemo } from '../services/ocrMemo.js';
 import { mergeProductData } from '../services/merge.js';
-import { isAllowedImageUrl } from '../services/imageOcr.js';
+import { isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
 import { cacheKey } from '../services/cache.js';
 import { createOcrLimiter } from '../services/ocrLimiter.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
@@ -71,18 +72,50 @@ function check(context, field, actual, expected) {
   }
 }
 
+const SAMPLE_PARSERS = {
+  table: ['parseNutritionTable', parseNutritionTable],
+  best: ['parseBestNutritionBlock', parseBestNutritionBlock],
+};
+
 /** @param {object} fixture */
-function runOcrSamples(fixture) {
+async function runOcrSamples(fixture) {
   for (const sample of fixture.ocrSamples || []) {
     const context = `${fixture.name} / ${sample.label}`;
-    const parsed = parseNutritionTable(sample.text);
-    if (!parsed) {
-      failed++;
-      failures.push(`${context} — parseNutritionTable returned null`);
-      continue;
+    for (const key of sample.parsers || ['table']) {
+      const [parserName, parse] = SAMPLE_PARSERS[key];
+      const where = sample.parsers ? `${context} [${key}]` : context;
+      const parsed = parse(sample.text);
+      const expected = Object.entries(sample.expected || {});
+      if (!parsed && expected.length) {
+        failed++;
+        failures.push(`${where} — ${parserName} returned null`);
+        continue;
+      }
+      for (const [field, want] of expected) {
+        check(where, field, parsed[field], want);
+      }
+      // Rows the label OCR did not read must not get invented values.
+      for (const field of sample.absent || []) {
+        if (parsed?.[field] == null) passed++;
+        else {
+          failed++;
+          failures.push(`${where} — ${field}: got ${parsed[field]}, expected no value`);
+        }
+      }
     }
-    for (const [field, expected] of Object.entries(sample.expected)) {
-      check(context, field, parsed[field], expected);
+    if (sample.labelAccepted === false) {
+      const { merged } = await mergeProductData({ retailer: 'test', title: fixture.name }, null, {
+        text: sample.text,
+        sources: ['product_image_ocr'],
+        ocrImageCount: 1,
+      });
+      if (!merged.nutrition?._fromImage) passed++;
+      else {
+        failed++;
+        failures.push(
+          `${context} — unverifiable read used as pack nutrition: ${JSON.stringify(merged.nutrition)}`
+        );
+      }
     }
   }
 
@@ -224,6 +257,22 @@ function runImageHostAllowlistTests() {
     else {
       failed++;
       failures.push(`image host allowlist — allowed ${url}`);
+    }
+  }
+}
+
+/** OCR result barcode: label text first, else the one barcode the flavour blocks share. */
+function runResultBarcodeTests() {
+  const cases = [
+    ['label-text barcode wins', pickResultBarcode(new Set(['8901725121211']), [{ barcode: '8901725121228' }]), '8901725121211'],
+    ['single block barcode when the text has none', pickResultBarcode(new Set(), [{ barcode: '8901725121211' }, { barcode: null }]), '8901725121211'],
+    ['conflicting block barcodes give none', pickResultBarcode(new Set(), [{ barcode: '8901725121211' }, { barcode: '8901725121228' }]), null],
+  ];
+  for (const [label, actual, expected] of cases) {
+    if (actual === expected) passed++;
+    else {
+      failed++;
+      failures.push(`result barcode — ${label}: got ${actual}, expected ${expected}`);
     }
   }
 }
@@ -558,6 +607,7 @@ if (!files.length) {
 console.log(`Running ${files.length} product fixture(s)${LIVE ? ' + live tier' : ''}\n`);
 runGenericOcrQualityTests();
 runImageHostAllowlistTests();
+runResultBarcodeTests();
 runCacheKeyTests();
 runCorsPolicyTests();
 await runOcrLimiterTests();
@@ -567,7 +617,7 @@ await runCompositionMergeTest();
 for (const file of files) {
   const fixture = JSON.parse(readFileSync(join(FIXTURES_DIR, file), 'utf8'));
   const before = failed;
-  runOcrSamples(fixture);
+  await runOcrSamples(fixture);
   if (LIVE) await runLive(fixture);
   const status = failed === before ? 'ok  ' : 'FAIL';
   console.log(`  [${status}] ${fixture.name}`);

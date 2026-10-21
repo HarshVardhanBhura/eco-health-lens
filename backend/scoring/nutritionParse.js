@@ -479,6 +479,83 @@ export function hasFullNutritionTable(text) {
   return hasHeader && hasMacros;
 }
 
+/** Any nutrient row label, OCR-tolerant ("Proteln", "TansFat", "Sagar"). */
+const NUTRIENT_LABEL_RE =
+  /energy|\bkcal\b|prote[il]n|carbohydrate|carboh|carhaty|drates|sugars?|sugas|sagar|sagas|sugsan|satur|fat|fib(?:re|er)|dietary|sodium|cholest|\bsalt\b/i;
+/** Unit printed right after a row label: "(kcal)", "(g)" (OCR "(9)", "(q)"), "mg)". */
+const ROW_UNIT_RE = /^\s*(?:[({[]\s*(?:kcal|kj|mcg|mg|ma|[g9q0])\s*[)}\]]|(?:kcal|kj|mcg|mg|g)\b)/i;
+
+/**
+ * Numeric tokens in a row's text. Digits glued to letters ("S04") are kept:
+ * they hold the column's place, and skipping them would shift the read onto
+ * the per-serve column.
+ * @param {string} text
+ */
+function rowNumberTokens(text) {
+  return text.match(/\d+(?:\.\d+)?/g) || [];
+}
+
+/** @param {string} text */
+function rowNumbers(text) {
+  return rowNumberTokens(text).map((t) => parseFloat(t));
+}
+
+/**
+ * Text a row owns: from just past its label (the label words run until a
+ * digit, line break or bracket, plus any unit like "(kcal)") up to the next
+ * nutrient label — or, when that label is on a later line, up to the start of
+ * that line (values wrapped onto their own line still count; a stray digit at
+ * the start of the next row's line does not). A number beyond that belongs to
+ * another row: reading it would hand a garbled row its neighbour's value, or
+ * let a whole flattened table count as one row.
+ * @param {string} text text starting at the row label
+ * @param {number} [maxLength]
+ */
+function ownRowText(text, maxLength = 100) {
+  const stop = text.search(/[\d\n({[]/);
+  let start = stop < 0 ? text.length : stop;
+  const unit = text.slice(start).match(ROW_UNIT_RE);
+  if (unit) start += unit[0].length;
+  const rest = text.slice(start, start + maxLength);
+  const next = rest.search(NUTRIENT_LABEL_RE);
+  if (next < 0) return rest;
+  const nextLineStart = rest.lastIndexOf('\n', next);
+  return rest.slice(0, nextLineStart >= 0 ? nextLineStart : next);
+}
+
+/** Gram rows whose dropped decimal point the parser repairs ("314" → 31.4). */
+const DECIMAL_ROWS = [
+  ['carbs_g', /carbohydrate|carhaty|carboh|drates/i],
+  ['protein_g', /prote[il]n/i],
+  ['fat_g', /total\s*fat|to[tu][ao]?l\s*?fat/i],
+  ['sugar_g', /total\s*sugars?/i],
+  ['saturated_fat_g', /satur/i],
+  ['fiber_g', /fib(?:re|er)/i],
+];
+
+/**
+ * True when a parsed value is a repaired dropped decimal: its row printed an
+ * integer ten times the value ("Carbohydrates (g) 314" read as 31.4). Such a
+ * table is losing decimal points, so its other integer readings (protein "63"
+ * for 6.3) are ambiguous unless a label energy value can cross-check them.
+ * @param {Record<string, unknown> | null | undefined} nutrition
+ * @param {string} text
+ */
+export function hasDroppedDecimalEvidence(nutrition, text) {
+  if (!nutrition || !text) return false;
+  for (const line of text.split('\n')) {
+    for (const [key, re] of DECIMAL_ROWS) {
+      const value = Number(nutrition[key]);
+      if (nutrition[key] == null || !Number.isFinite(value) || Number.isInteger(value)) continue;
+      const m = line.match(re);
+      if (!m) continue;
+      const tokens = rowNumberTokens(ownRowText(line.slice(m.index)));
+      if (tokens.some((t) => !t.includes('.') && Number(t) === Math.round(value * 10))) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Prefer the per-100g energy on the Energy (kcal) row (avoids serve-column / OCR junk like 508).
  * @param {string} text
@@ -501,7 +578,10 @@ export function refineEnergyFromLabel(text, nutrition) {
   const rowEnergyValues = [];
   for (const line of block.split(/\n/)) {
     if (!/energy/i.test(line)) continue;
-    for (const raw of line.match(/\b\d{3}(?:\.\d+)?\b/g) || []) {
+    // Only digits the Energy row owns: on a merged or flattened line the carbs
+    // row's "314" must not become energy.
+    const row = ownRowText(line.slice(line.search(/energy/i)));
+    for (const raw of row.match(/\b\d{3}(?:\.\d+)?\b/g) || []) {
       const value = Number(raw);
       if (value >= 150 && value <= 600) rowEnergyValues.push(value);
     }
@@ -518,9 +598,9 @@ export function refineEnergyFromLabel(text, nutrition) {
   const candidates = [...extractExplicitKcalValues(text)];
 
   for (const line of block.split(/\n/)) {
-    if (!/energy/i.test(line)) continue;
-    const nums = (line.match(/\d+\.?\d*/g) || []).map((x) => parseFloat(x));
-    for (const n of nums) {
+    const energyAt = line.search(/energy/i);
+    if (energyAt < 0) continue;
+    for (const n of rowNumbers(ownRowText(line.slice(energyAt)))) {
       if (n >= 300 && n <= 600) candidates.push(n);
     }
   }
@@ -529,11 +609,11 @@ export function refineEnergyFromLabel(text, nutrition) {
     candidates.push(Number(nutrition.energy_kcal));
   }
 
-  const inline = block.match(
-    /energy\s*\(?\s*kcal\s*\)?[^\d]*((?:\d{3}(?:\.\d{1,2})?\s*){1,4})/i
-  );
-  if (inline) {
-    for (const m of inline[1].match(/\d{3}(?:\.\d{1,2})?/g) || []) {
+  // Values printed after "Energy (kcal)" — possibly wrapped onto the next line,
+  // but never past the next nutrient's label.
+  const inlineAt = block.search(/energy\s*\(?\s*kcal/i);
+  if (inlineAt >= 0) {
+    for (const m of ownRowText(block.slice(inlineAt)).match(/\d{3}(?:\.\d{1,2})?/g) || []) {
       const v = parseFloat(m);
       if (v >= 300 && v <= 600) candidates.push(v);
     }
@@ -680,15 +760,13 @@ function parseLineBasedNutrition(text) {
     for (const { re, key } of rowDefs) {
       if (nutrition[key] != null) continue;
       if (!re.test(line)) continue;
-      // On single-line OCR dumps, take digits near the nutrient name — otherwise
-      // "Per100" / "5%" steal the first column from Protein/Carbs rows.
+      // Only digits this row owns, up to the next nutrient's label — on
+      // single-line OCR dumps "Per100" / "5%" / the next row must not supply
+      // the value, and a row with no number of its own gets none.
       const m = line.match(re);
-      const window =
-        m?.index != null ? line.slice(m.index, Math.min(line.length, m.index + 56)) : line;
-      const nums = (window.match(/\d+\.?\d*/g) || [])
-        .map((x) => parseFloat(x))
-        .filter((n) => !Number.isNaN(n) && n !== 100);
-      const val = pickPer100gRowValue(nums.length ? nums : lineNums, key, nutrition);
+      const nums = rowNumbers(ownRowText(line.slice(m.index), 56)).filter((n) => n !== 100);
+      if (!nums.length) continue;
+      const val = pickPer100gRowValue(nums, key, nutrition);
       if (val == null) continue;
       nutrition[key] = val;
       // Do not break — pale-slide OCR often dumps every nutrient onto one line.
@@ -712,63 +790,76 @@ function extractLineMacroHints(text) {
 
   const block = text.slice(idx, idx + 4000);
   for (const line of block.split(/\n/)) {
-    const nums = (line.match(/\d+\.?\d*/g) || [])
-      .map((x) => parseFloat(x))
-      .filter((n) => !Number.isNaN(n));
-    if (!nums.length) continue;
+    if (!/\d/.test(line)) continue;
+    // Each hint reads only its own row's digits: on a merged or flattened line
+    // ("… Saturated Fat 0.0 … Serving size 10 …") a row must not take another's.
+    const row = (re) => {
+      const at = line.search(re);
+      if (at < 0) return null;
+      const own = ownRowText(line.slice(at));
+      return { text: own, nums: rowNumbers(own) };
+    };
 
-    if (/carbohydrate|carhaty|carboh|carb\b/i.test(line)) {
-      const v = nums.find((n) => n >= 45 && n <= 75);
+    const carbs = row(/carbohydrate|carhaty|carboh|carb\b/i);
+    if (carbs) {
+      const v = carbs.nums.find((n) => n >= 45 && n <= 75);
       if (v != null) hints.carbs_g = v;
       else {
-        const droppedTwo = nums.find((n) => n >= 3000 && n <= 9000);
-        const droppedOne = nums.find((n) => n >= 300 && n <= 900);
+        const droppedTwo = carbs.nums.find((n) => n >= 3000 && n <= 9000);
+        const droppedOne = carbs.nums.find((n) => n >= 300 && n <= 900);
         if (droppedTwo != null) hints.carbs_g = scaleDroppedDecimal(droppedTwo, 2);
         else if (droppedOne != null) hints.carbs_g = scaleDroppedDecimal(droppedOne, 1);
       }
     }
-    if (/protein/i.test(line)) {
+    const protein = row(/protein/i);
+    if (protein) {
       // Concentrates (wheat gluten, whey) are 40–90g; snacks are typically 3–15g.
       // Do NOT /10 a real concentrate value (75 → 7.5).
-      const concentrate = nums.find((n) => n >= 40 && n <= 90);
-      const typical = nums.find((n) => n >= 3 && n <= 25);
+      const concentrate = protein.nums.find((n) => n >= 40 && n <= 90);
+      const typical = protein.nums.find((n) => n >= 3 && n <= 25);
       if (typical != null) hints.protein_g = typical;
       else if (concentrate != null) hints.protein_g = concentrate;
       else {
         // Snack OCR dropped decimal: "56" meant 5.6 when no better value exists.
-        const mis = nums.find((n) => n >= 50 && n <= 90);
+        const mis = protein.nums.find((n) => n >= 50 && n <= 90);
         if (mis != null) hints.protein_g = Math.round((mis / 10) * 10) / 10;
       }
     }
-    if (/saturated\s+fat|saturat|batant|fal\b/i.test(line)) {
-      const v = nums.find((n) => n >= 5 && n <= 15);
+    const saturated = row(/saturated\s+fat|saturat|batant|fal\b/i);
+    if (saturated) {
+      const v = saturated.nums.find((n) => n >= 5 && n <= 15);
       if (v != null) hints.saturated_fat_g = v;
       else {
-        const mis = nums.find((n) => n >= 50 && n <= 90);
+        const mis = saturated.nums.find((n) => n >= 50 && n <= 90);
         if (mis != null) hints.saturated_fat_g = Math.round((mis / 10) * 10) / 10;
       }
     }
-    if (/total\s+fat/i.test(line) && !/saturated|saturat/i.test(line)) {
-      const v = nums.find((n) => n >= 8 && n <= 25);
+    const fat = /saturated|saturat/i.test(line) ? null : row(/total\s+fat/i);
+    if (fat) {
+      const v = fat.nums.find((n) => n >= 8 && n <= 25);
       if (v != null) hints.fat_g = v;
     }
-    if (/total\s+sugar|sagar|sagas|tate\s+sag/i.test(line) && !/added|acded|carb|carhaty/i.test(line)) {
-      const dec = line.match(/(?:^|[^\d])(\d)\s*[\.,]\s*(\d)(?:\s|g|$)/);
+    const sugar = /added|acded|carb|carhaty/i.test(line)
+      ? null
+      : row(/total\s+sugar|sagar|sagas|tate\s+sag/i);
+    if (sugar) {
+      const dec = sugar.text.match(/(?:^|[^\d])(\d)\s*[\.,]\s*(\d)(?:\s|g|$)/);
       if (dec) hints.sugar_g = parseFloat(`${dec[1]}.${dec[2]}`);
       else {
-        const decNum = nums.find((n) => hasMacroDecimal(n) && n >= 0.5 && n <= 15);
+        const decNum = sugar.nums.find((n) => hasMacroDecimal(n) && n >= 0.5 && n <= 15);
         if (decNum != null) hints.sugar_g = decNum;
         else {
-          const v = nums.find((n) => n >= 1 && n <= 5);
+          const v = sugar.nums.find((n) => n >= 1 && n <= 5);
           if (v != null && v > 1) hints.sugar_g = v;
         }
       }
     }
-    if (/added\s+sugar|sugsan|acded/i.test(line)) {
-      const dec = line.match(/(\d)\s*[\.,]\s*(\d)/);
+    const added = row(/added\s+sugar|sugsan|acded/i);
+    if (added) {
+      const dec = added.text.match(/(\d)\s*[\.,]\s*(\d)/);
       if (dec) hints.added_sugar_g = parseFloat(`${dec[1]}.${dec[2]}`);
       else {
-        const v = nums.find((n) => n >= 0.5 && n <= 3);
+        const v = added.nums.find((n) => n >= 0.5 && n <= 3);
         if (v != null && v > 1) hints.added_sugar_g = v;
       }
     }
@@ -1318,14 +1409,16 @@ function parseDualColumnPer100g(text) {
   for (const [re, key] of rowPatterns) {
     const m = block.match(re);
     if (!m || nutrition[key] != null) continue;
-    const tail = block.slice(m.index ?? 0, (m.index ?? 0) + 100);
-    const nums = (tail.match(/\d+\.?\d*/g) || []).map(parseFloat);
+    // Only digits the row owns: a garbled row with no number of its own
+    // (Total Fat) must not take the next row's value (Saturated Fat's 0.0).
+    const nums = rowNumbers(ownRowText(block.slice(m.index ?? 0)));
+    if (!nums.length) continue;
     const maxSugar =
       key === 'added_sugar_g' && nutrition.sugar_g != null
         ? Number(nutrition.sugar_g)
         : null;
     let val = pickPer100gRowValue(nums, key, nutrition);
-    if (val == null) val = parseFloat(m[1]);
+    if (val == null) val = nums[0];
     if (key === 'added_sugar_g' && val >= 10 && maxSugar != null && val / 10 <= maxSugar) {
       val = Math.round((val / 10) * 10) / 10;
     }
