@@ -40,6 +40,38 @@ function overOcrBudget(deadline) {
 const FLAVOUR_ALT_RE = /cranberr|fruit\s*(?:&|and)\s*nut|intense|70\s*%?\s*dark|bournville/i;
 
 /**
+ * Amazon's product-image CDNs. Image URLs come from the client payload, so the
+ * server fetches only from these hosts (every redirect hop included) — anything
+ * else would let a request make the backend call arbitrary or internal addresses.
+ */
+const ALLOWED_IMAGE_HOSTS = new Set([
+  'm.media-amazon.com',
+  'images-na.ssl-images-amazon.com',
+  'images-eu.ssl-images-amazon.com',
+  'images-fe.ssl-images-amazon.com',
+]);
+const MAX_IMAGE_REDIRECTS = 3;
+
+/**
+ * @param {string} url
+ */
+export function isAllowedImageUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === 'https:' &&
+    parsed.port === '' &&
+    !parsed.username &&
+    !parsed.password &&
+    ALLOWED_IMAGE_HOSTS.has(parsed.hostname)
+  );
+}
+
+/**
  * Prefer full-resolution Amazon gallery URLs for OCR.
  * @param {string} url
  */
@@ -506,12 +538,13 @@ export async function extractFromProductImages(images, options = {}) {
 
   let ranked = [...(images || [])]
     .filter((img) => img?.url?.startsWith('http'))
-    .map((img) => ({ ...img, url: upgradeAmazonImageUrl(img.url) }));
+    .map((img) => ({ ...img, url: upgradeAmazonImageUrl(img.url) }))
+    .filter((img) => isAllowedImageUrl(img.url));
 
   const selected = options.selectedImageUrl
     ? upgradeAmazonImageUrl(options.selectedImageUrl)
     : null;
-  if (selected) {
+  if (selected && isAllowedImageUrl(selected)) {
     const hit = ranked.find((i) => urlsMatch(i.url, selected));
     if (hit) hit.priority = (hit.priority || 0) + 100;
     else ranked.unshift({ url: selected, alt: '', priority: 100 });
@@ -1042,15 +1075,32 @@ function extractFromImageAltsOnly(images) {
  */
 async function fetchImageBuffer(url) {
   try {
-    const res = await fetch(url, {
-      headers: {
-        Referer: 'https://www.amazon.in/',
-        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      },
-      signal: AbortSignal.timeout(8000),
-    });
+    // One timeout across all hops; redirects are followed by hand so each
+    // Location is re-checked against the host allowlist.
+    const signal = AbortSignal.timeout(8000);
+    let target = url;
+    let res;
+    for (let hop = 0; ; hop++) {
+      if (!isAllowedImageUrl(target)) {
+        console.warn('[EcoHealth] image fetch blocked (host not allowed):', String(target).slice(0, 100));
+        return null;
+      }
+      res = await fetch(target, {
+        headers: {
+          Referer: 'https://www.amazon.in/',
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        },
+        redirect: 'manual',
+        signal,
+      });
+      const location = res.headers.get('location');
+      if (res.status < 300 || res.status >= 400 || !location) break;
+      await res.body?.cancel();
+      if (hop >= MAX_IMAGE_REDIRECTS) return null;
+      target = new URL(location, target).href;
+    }
     if (!res.ok) return null;
     const contentType = res.headers.get('content-type') || '';
     const buf = Buffer.from(await res.arrayBuffer());

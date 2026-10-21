@@ -10,6 +10,7 @@ import { scoreAdditives, parseIngredientsWithSentiment } from '../scoring/ingred
 import { buildHealthScore } from '../scoring/health.js';
 import { buildEcoScore } from '../scoring/eco.js';
 import { cacheKey, getCached, setCached } from '../services/cache.js';
+import { ocrLimiter } from '../services/ocrLimiter.js';
 import { hasRichIngredientList } from '../scoring/ingredientInference.js';
 import { buildMultiVariantAnalysis } from '../scoring/variants.js';
 import {
@@ -23,6 +24,9 @@ import {
 
 const DISCLAIMER =
   'Informational only — not medical advice, not environmental certification, not affiliated with Amazon.';
+
+/** Floor for the OCR budget after time spent queued for an OCR slot is deducted. */
+const MIN_OCR_BUDGET_MS = 8_000;
 
 /**
  * @param {object} payload
@@ -77,6 +81,21 @@ export async function analyzeProduct(payload) {
   const hit = bypassCache ? null : getCached(key);
   if (hit) return hit;
 
+  // Requests carrying pack images run barcode decode + OCR, so they take a slot
+  // from the OCR limiter (OcrBusyError when the server is saturated).
+  const imageWork =
+    payload.skipImageOcr !== true &&
+    ((payload.productImageBuffers || []).length > 0 || (payload.productImages || []).length > 0);
+  if (!imageWork) return runAnalysis(payload, key, 0);
+  return ocrLimiter.run((waitedMs) => runAnalysis(payload, key, waitedMs));
+}
+
+/**
+ * @param {object} payload
+ * @param {string} key cache key for this payload
+ * @param {number} ocrWaitMs time spent queued for an OCR slot
+ */
+async function runAnalysis(payload, key, ocrWaitMs) {
   let imageData = null;
   // Fresh fruit/veg has no barcode, label, or ingredient list — detect it early
   // so we can skip the (slow, pointless) image OCR and score it as a whole food.
@@ -161,18 +180,21 @@ export async function analyzeProduct(payload) {
 
 
   if (runImageOcr && (payload.productImages?.length || hasBuffers)) {
+    const ocrBudgetMs = payload.ocrSelectedOnly
+      ? 30_000
+      : hasBuffers && payload.autoNutritionOcr
+        ? 70_000
+        : offHit
+          ? 18_000
+          : 45_000;
     const fullOcr = await extractFromProductImages(payload.productImages || [], {
       selectedImageUrl: payload.selectedImageUrl,
       imageBuffers: payload.productImageBuffers,
       ocrSelectedOnly: payload.ocrSelectedOnly === true,
       autoNutritionOcr: payload.autoNutritionOcr === true,
-      ocrBudgetMs: payload.ocrSelectedOnly
-        ? 30_000
-        : hasBuffers && payload.autoNutritionOcr
-          ? 70_000
-          : offHit
-            ? 18_000
-            : 45_000,
+      // Time spent queued comes out of the budget so the response still lands
+      // before the extension's request timeout.
+      ocrBudgetMs: Math.max(MIN_OCR_BUDGET_MS, ocrBudgetMs - ocrWaitMs),
     });
     imageData = fullOcr || imageData;
     for (const b of [imageData?.barcode, ...(imageData?.barcodes || [])].filter(Boolean)) {
@@ -472,9 +494,6 @@ export async function analyzeProduct(payload) {
       (Boolean(merged.nutrition?._fromImage) &&
         nutritionFieldCount(merged.nutrition) >= 2 &&
         merged.nutrition?.energy_kcal != null),
-    ocrTextPreview: imageData?.text
-      ? imageData.text.replace(/\s+/g, ' ').trim().slice(0, 180)
-      : null,
     autoNutritionOcr: Boolean(payload.autoNutritionOcr),
     nutritionSource: merged.isFreshProduce
       ? merged.produceNutritionSource || 'produce_db'
@@ -533,6 +552,12 @@ export async function registerAnalyzeRoutes(fastify) {
     try {
       return await analyzeProduct(request.body);
     } catch (e) {
+      if (e?.code === 'OCR_BUSY') {
+        return reply
+          .code(503)
+          .header('Retry-After', String(e.retryAfterSeconds))
+          .send({ error: e.message });
+      }
       request.log.error(e);
       return reply.code(500).send({ error: 'Analysis failed' });
     }

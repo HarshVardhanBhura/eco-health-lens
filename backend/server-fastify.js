@@ -3,14 +3,14 @@
  */
 import Fastify from 'fastify';
 import { registerAnalyzeRoutes } from './routes/analyze.js';
+import { MAX_BODY_BYTES, corsHeaders } from './httpPolicy.js';
 
 const PORT = Number(process.env.PORT) || 3000;
-const fastify = Fastify({ logger: true });
+// Fastify's 1 MB default body limit would reject the extension's image uploads.
+const fastify = Fastify({ logger: true, bodyLimit: MAX_BODY_BYTES });
 
-fastify.addHook('onRequest', async (_request, reply) => {
-  reply.header('Access-Control-Allow-Origin', '*');
-  reply.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  reply.header('Access-Control-Allow-Headers', 'Content-Type');
+fastify.addHook('onRequest', async (request, reply) => {
+  reply.headers(corsHeaders(request.headers.origin));
 });
 
 fastify.options('*', async (_request, reply) => reply.code(204).send());

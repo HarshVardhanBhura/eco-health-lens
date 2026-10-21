@@ -2929,9 +2929,6 @@ function startLandingImageWatcher(selectors) {
           );
         }
         if (result.enrichment) {
-          if (result.enrichment.ocrTextPreview) {
-            console.info('[EcoHealth] OCR text preview:', result.enrichment.ocrTextPreview);
-          }
           console.info(
             '[EcoHealth] nutrition (re-analyze):',
             result.enrichment.nutritionSource,

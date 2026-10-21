@@ -9,6 +9,18 @@ function $(id) {
   return document.getElementById(id);
 }
 
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/**
+ * Escape a value for an innerHTML template. Result text (ingredient and variant
+ * names, rationale) comes from the product page and pack OCR, so it must never
+ * be interpolated raw.
+ * @param {unknown} value
+ */
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+}
+
 /** @type {HTMLElement | null} */
 let activeGradePill = null;
 
@@ -187,13 +199,15 @@ function renderHealthBreakdown(health) {
     const pct = Math.min(100, m.refPercent ?? 0);
     const row = document.createElement('div');
     row.className = 'macro-row';
+    const valueText =
+      m.value != null ? `${m.value}${m.unit || 'g'}` : m.value_g != null ? `${m.value_g}g` : '';
     row.innerHTML = `
       <div class="macro-name">
-        <span>${m.name}</span>
-        <span>${m.value != null ? `${m.value}${m.unit || 'g'}` : m.value_g != null ? `${m.value_g}g` : ''} ${pct ? `(${pct}% DV)` : ''}</span>
+        <span>${escapeHtml(m.name)}</span>
+        <span>${escapeHtml(valueText)} ${pct ? `(${pct}% DV)` : ''}</span>
       </div>
       <div class="bar-track">
-        <div class="bar-fill ${m.status || 'neutral'}" style="width:${pct}%"></div>
+        <div class="bar-fill ${escapeHtml(m.status || 'neutral')}" style="width:${pct}%"></div>
       </div>
     `;
     macroEl.appendChild(row);
@@ -211,7 +225,7 @@ function renderHealthBreakdown(health) {
     if (score == null) continue;
     const div = document.createElement('div');
     div.className = 'sub-row';
-    div.innerHTML = `<span>${label}</span><span>${score}</span>`;
+    div.innerHTML = `<span>${label}</span><span>${escapeHtml(score)}</span>`;
     sub.appendChild(div);
   }
 }
@@ -253,16 +267,17 @@ function renderVariants(variants) {
             ? 'Listing only (pack label not read)'
             : '';
     const summary = v.summaryLine || h.rationale?.[0]?.text || '';
+    const grade = escapeHtml(h.grade || '');
 
     card.innerHTML = `
       <header class="variant-card-header">
         <div class="variant-title-block">
-          <h3>${v.name}</h3>
-          <p class="variant-summary">${summary}</p>
+          <h3>${escapeHtml(v.name)}</h3>
+          <p class="variant-summary">${escapeHtml(summary)}</p>
         </div>
         <div class="variant-scores">
-          <span class="variant-score">${h.total ?? '—'}</span>
-          ${h.grade ? `<button type="button" class="grade-pill grade-pill-sm grade-${String(h.grade).toLowerCase()} variant-grade-btn" data-grade="${h.grade}">Grade ${h.grade}</button>` : ''}
+          <span class="variant-score">${escapeHtml(h.total ?? '—')}</span>
+          ${grade ? `<button type="button" class="grade-pill grade-pill-sm grade-${grade.toLowerCase()} variant-grade-btn" data-grade="${grade}">Grade ${grade}</button>` : ''}
           ${src ? `<span class="variant-src">${src}</span>` : ''}
         </div>
       </header>
@@ -274,7 +289,7 @@ function renderVariants(variants) {
     if (h.rationale?.length) {
       detailHtml += '<p class="variant-detail-title">Why this score</p><ul class="variant-rationale">';
       for (const r of h.rationale) {
-        detailHtml += `<li class="${r.type || 'neutral'}">${r.text}</li>`;
+        detailHtml += `<li class="${escapeHtml(r.type || 'neutral')}">${escapeHtml(r.text)}</li>`;
       }
       detailHtml += '</ul>';
     }
@@ -282,7 +297,7 @@ function renderVariants(variants) {
     if (flagged.length) {
       detailHtml += '<p class="variant-detail-title">Flagged ingredients</p><ul class="variant-ing-list">';
       for (const ing of flagged.slice(0, 5)) {
-        detailHtml += `<li class="ingredient-bad">${ing.text}</li>`;
+        detailHtml += `<li class="ingredient-bad">${escapeHtml(ing.text)}</li>`;
       }
       detailHtml += '</ul>';
     }
@@ -352,7 +367,7 @@ function renderFlaggedIngredients(ingredients) {
             ? 'ingredient-bad'
             : 'ingredient-neutral';
       li.className = cls;
-      li.innerHTML = `<span>${ing.text}</span>${ing.reason ? `<span class="reason">${ing.reason}</span>` : ''}`;
+      li.innerHTML = `<span>${escapeHtml(ing.text)}</span>${ing.reason ? `<span class="reason">${escapeHtml(ing.reason)}</span>` : ''}`;
       ul.appendChild(li);
     }
   };

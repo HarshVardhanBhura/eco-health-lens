@@ -67,6 +67,20 @@ If the key is absent, the bundled table is still used; only uncommon items fall 
 "limited data". Produce results carry a separate portion / daily-limit note (driven by
 natural sugar) rather than penalising the score.
 
+#### Request limits and API access (optional env vars)
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ALLOWED_EXTENSION_IDS` | any extension | Comma-separated extension IDs given CORS access. Web pages are always refused. Set it on Render to the Web Store ID (shown on `chrome://extensions` and in the store URL), plus your unpacked dev ID if you point dev builds at Render. |
+| `OCR_CONCURRENCY` | `1` | Pack-image analyses (barcode decode + OCR) run at once; each holds a Tesseract worker (~100–200 MB). |
+| `OCR_MAX_QUEUE` | `2` | Image requests allowed to wait for a slot; beyond that the API returns `503` with `Retry-After`. |
+| `OCR_MAX_WAIT_MS` | `10000` | Longest wait for a slot before `503`. Time spent waiting comes out of that request's OCR budget (min 8 s). |
+| `MAX_BODY_BYTES` | `33554432` (32 MB) | Largest accepted request body; larger ones get `413`. |
+
+The backend cache is keyed on the full request content (page data and images; the page URL is
+ignored), so a stored result is only reused for an identical request — never served to a
+client that sent different data.
+
 ### 2. Extension icons (once)
 
 ```powershell

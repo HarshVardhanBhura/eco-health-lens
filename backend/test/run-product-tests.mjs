@@ -24,6 +24,10 @@ import {
   selectBestLabelCandidate,
 } from '../services/labelOcr.js';
 import { mergeProductData } from '../services/merge.js';
+import { isAllowedImageUrl } from '../services/imageOcr.js';
+import { cacheKey } from '../services/cache.js';
+import { createOcrLimiter } from '../services/ocrLimiter.js';
+import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
 
 const LIVE = process.argv.includes('--live');
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -188,6 +192,147 @@ function runGenericOcrQualityTests() {
   }
 }
 
+/** Server-side image fetches must stay on Amazon's CDN (client sends the URLs). */
+function runImageHostAllowlistTests() {
+  const allowed = [
+    'https://m.media-amazon.com/images/I/71FNW0GeB0L._UX1500_.jpg',
+    'https://images-eu.ssl-images-amazon.com/images/I/41abcdEFgh.jpg',
+  ];
+  const blocked = [
+    'http://m.media-amazon.com/images/I/71FNW0GeB0L._UX1500_.jpg',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://127.0.0.1/images/I/71FNW0GeB0L._UX1500_.jpg',
+    'https://m.media-amazon.com.evil.example/images/I/x.jpg',
+    'https://m.media-amazon.com@evil.example/images/I/x.jpg',
+    'https://m.media-amazon.com:8443/images/I/x.jpg',
+    'https://evil.example/?next=https://m.media-amazon.com/',
+    'file:///etc/passwd',
+    'not a url',
+  ];
+  for (const url of allowed) {
+    if (isAllowedImageUrl(url)) passed++;
+    else {
+      failed++;
+      failures.push(`image host allowlist — rejected Amazon CDN URL ${url}`);
+    }
+  }
+  for (const url of blocked) {
+    if (!isAllowedImageUrl(url)) passed++;
+    else {
+      failed++;
+      failures.push(`image host allowlist — allowed ${url}`);
+    }
+  }
+}
+
+/** One client's page data must never be served from cache to another client. */
+function runCacheKeyTests() {
+  const base = {
+    retailer: 'amazon_in',
+    asin: 'B000000001',
+    url: 'https://www.amazon.in/dp/B000000001?ref=a',
+    title: 'Classic Salted Namkeen 200g',
+    ingredientsText: 'Gram flour, salt',
+    productImageBuffers: [{ base64: 'AAAA', imageRole: 'nutrition_table' }],
+  };
+  const sameKey = [
+    ['URL query', { ...base, url: 'https://www.amazon.in/dp/B000000001?ref=b' }],
+    ['forceRefresh flag', { ...base, forceRefresh: true }],
+    ['field order', Object.fromEntries(Object.entries(base).reverse())],
+  ];
+  const newKey = [
+    ['ingredients', { ...base, ingredientsText: 'Organic sprouted moong' }],
+    ['nutrition text', { ...base, nutritionPageText: 'Energy 90 kcal' }],
+    ['image bytes', { ...base, productImageBuffers: [{ base64: 'AAAB', imageRole: 'nutrition_table' }] }],
+  ];
+  const key = cacheKey(base);
+  for (const [label, payload] of sameKey) {
+    if (cacheKey(payload) === key) passed++;
+    else {
+      failed++;
+      failures.push(`cache key — changing ${label} should keep the key`);
+    }
+  }
+  for (const [label, payload] of newKey) {
+    if (cacheKey(payload) !== key) passed++;
+    else {
+      failed++;
+      failures.push(`cache key — changing ${label} must change the key`);
+    }
+  }
+}
+
+/** Only extension origins get CORS access; web pages never do. */
+function runCorsPolicyTests() {
+  const extId = 'a'.repeat(32);
+  const ext = `chrome-extension://${extId}`;
+  const cases = [
+    ['any extension when none pinned', isAllowedOrigin(ext, []), true],
+    ['pinned extension', isAllowedOrigin(ext, [extId]), true],
+    ['unpinned extension', isAllowedOrigin(`chrome-extension://${'b'.repeat(32)}`, [extId]), false],
+    ['web page', isAllowedOrigin('https://evil.example', []), false],
+    ['opaque origin', isAllowedOrigin('null', []), false],
+    ['missing origin', isAllowedOrigin(undefined, []), false],
+    ['malformed extension id', isAllowedOrigin('chrome-extension://short', []), false],
+    ['no allow header for web page', 'Access-Control-Allow-Origin' in corsHeaders('https://evil.example'), false],
+  ];
+  for (const [label, actual, expected] of cases) {
+    if (actual === expected) passed++;
+    else {
+      failed++;
+      failures.push(`CORS policy — ${label}: got ${actual}, expected ${expected}`);
+    }
+  }
+}
+
+async function runOcrLimiterTests() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`OCR limiter — ${label}`);
+    }
+  };
+
+  // One slot, one queue place: the second job waits for the first, a third is refused.
+  const limiter = createOcrLimiter({ concurrency: 1, maxQueue: 1, maxWaitMs: 1000 });
+  let running = 0;
+  let maxRunning = 0;
+  const job = (ms) => async (waitedMs) => {
+    running++;
+    maxRunning = Math.max(maxRunning, running);
+    await sleep(ms);
+    running--;
+    return waitedMs;
+  };
+  const first = limiter.run(job(60));
+  const second = limiter.run(job(10));
+  const third = limiter.run(job(10)).catch((e) => e);
+  expect('full queue refuses with OCR_BUSY', (await third)?.code === 'OCR_BUSY');
+  await first;
+  expect('queued job is told how long it waited', (await second) >= 40);
+  expect('never more than one job at once', maxRunning === 1);
+  expect('slot and queue empty afterwards', limiter.stats().active === 0 && limiter.stats().waiting === 0);
+
+  // A waiter gives up after maxWaitMs and leaves the queue.
+  const short = createOcrLimiter({ concurrency: 1, maxQueue: 5, maxWaitMs: 20 });
+  const holder = short.run(() => sleep(80));
+  const timedOut = await short.run(async () => 'ran').catch((e) => e);
+  expect('wait past maxWaitMs refuses with OCR_BUSY', timedOut?.code === 'OCR_BUSY' && short.stats().waiting === 0);
+  await holder;
+  expect('usable again after a timeout', (await short.run(async () => 'ran')) === 'ran');
+
+  // A job that throws still frees its slot.
+  const failing = createOcrLimiter({ concurrency: 1, maxQueue: 0 });
+  await failing
+    .run(async () => {
+      throw new Error('boom');
+    })
+    .catch(() => {});
+  expect('failed job frees its slot', (await failing.run(async () => 'ok')) === 'ok');
+}
+
 async function runCompositionMergeTest() {
   const { merged } = await mergeProductData(
     {
@@ -312,6 +457,10 @@ if (!files.length) {
 
 console.log(`Running ${files.length} product fixture(s)${LIVE ? ' + live tier' : ''}\n`);
 runGenericOcrQualityTests();
+runImageHostAllowlistTests();
+runCacheKeyTests();
+runCorsPolicyTests();
+await runOcrLimiterTests();
 await runCompositionMergeTest();
 
 for (const file of files) {
