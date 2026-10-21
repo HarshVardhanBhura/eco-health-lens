@@ -425,6 +425,22 @@ async function runOffIndexTests() {
     'a page barcode resolves from the local index',
     byBarcode.result?.enrichment?.offMatchedBy === 'barcode' && byBarcode.result.enrichment.offProductName === 'Aloo Bhujia'
   );
+  // Search cards before their product page loads: title (and brand line) only.
+  const card = (asin, title, brand) => ({ retailer: 'amazon_in', asin, url: `https://www.amazon.in/dp/${asin}`, title, brand });
+  const [cardHit, cardByBrand, cardMiss] = await analyzeBatch(
+    [
+      card('B0OFFCARD1', "Lay's Potato Chips - Classic Salted, 80gm/82gm (Weight May Vary)"),
+      card('B0OFFCARD2', 'Nagpur Aloo Bhujia 1kg', "Haldiram's"),
+      card('B0OFFCARD3', 'Bikaji Aloo Bhujia 400g'),
+    ],
+    { matchOnly: true }
+  );
+  expect(
+    'a card matched by its title scores at once',
+    cardHit.result?.enrichment?.offMatchedBy === 'name' && cardHit.result.enrichment.offProductName === 'Classic Salted Potato Chips'
+  );
+  expect('a card matched by its brand line', cardByBrand.result?.enrichment?.offProductName === 'Aloo Bhujia');
+  expect('an unmatched card is left for its product page', cardMiss.unmatched === true && !cardMiss.result);
   const name = (listing) => matchByName(listing)?.entry.name ?? null;
 
   expect('EAN-13 barcode', matchByBarcode('8904004400762')?.entry.name === 'Aloo Bhujia');

@@ -21,8 +21,10 @@ score, nutrition breakdown, ingredient highlights, and an eco-impact estimate, w
 the Extension shows next to the product and in the browser side panel.
 
 **Search and category result pages.** The Extension shows a score on each product
-listed. To do this, when a listed product comes near the visible part of the page,
-the Extension loads that product's Amazon page in the background — the same
+listed. To do this, it sends the title (and brand, where shown) of each listed
+product to our backend, which looks it up in its copy of Open Food Facts. For a
+product not found there, when it comes near the visible part of the page, the
+Extension loads that product's Amazon page in the background — the same
 request your browser makes when you open the product, from your browser — and
 reads the same public product information described above (it does not download
 the product's images for this). It does not open tabs, click anything, or read

@@ -209,10 +209,12 @@ edit backend → npm test locally → commit → push main
 ## How scoring runs
 
 **Search and category pages.** Every product card gets a badge, so products can be compared
-without opening each one. When a card comes near the screen, the extension fetches its product
-page in the background (same origin, up to 4 at a time, stopping the download at the reviews) and
-scores it through `POST /v1/analyze/batch`. No pack images are read there; a card gets real
-nutrition from, in order:
+without opening each one. First, every card's title (and brand line, on grid layouts) goes to
+`POST /v1/analyze/batch` with `matchOnly`: cards the local Open Food Facts index recognises by
+brand + name (3 below) score within a second, with nothing loaded from Amazon. For the rest, when
+a card comes near the screen, the extension fetches its product page in the background (same
+origin, up to 4 at a time, stopping the download at the reviews) and scores it through the same
+route. No pack images are read there; a card gets real nutrition from, in order:
 
 1. **A barcode** listed on the product page, looked up in the local Open Food Facts index, then
    the live Open Food Facts API.
@@ -274,7 +276,7 @@ finishes.
 |--------|------|-------------|
 | GET | `/v1/health` | Liveness |
 | POST | `/v1/analyze` | Product payload → `AnalysisResult`, within one request (pack-image OCR is cut to fit the client's timeout) |
-| POST | `/v1/analyze/batch` | `{ items: [payload, …] }` (1–24) → `{ results: [{ asin, result \| error }] }` in input order. Page data only — no pack-image OCR — so a listing page's cards score in seconds. |
+| POST | `/v1/analyze/batch` | `{ items: [payload, …] }` (1–24) → `{ results: [{ asin, result \| error }] }` in input order. Page data only — no pack-image OCR — so a listing page's cards score in seconds. With `matchOnly: true` (search cards: title and brand only), only items the local Open Food Facts index matches are scored; the rest come back `{ asin, unmatched: true }`. |
 | POST | `/v1/jobs` | Product payload → `202 { jobId, status }`. Runs the deep analysis (pack-image OCR, full budget) in the background; identical payloads share one job. |
 | GET | `/v1/jobs/:id` | `{ jobId, status: queued \| running \| done \| error, result?, error? }`. Finished jobs are kept 15 minutes. |
 

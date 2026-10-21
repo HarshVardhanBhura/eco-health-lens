@@ -342,18 +342,24 @@ async function fetchAnalysis(payload) {
 /**
  * Score listing cards from page data (no OCR). Falls back to one request per
  * product on a backend that predates the batch route.
+ * matchOnly (search-card titles, before any product page loads) returns only
+ * Open Food Facts matches scored; on a backend without that option every
+ * other card comes back unmatched too, never as a title-only estimate.
  * @param {object[]} payloads
- * @returns {Promise<Array<{ asin: string, result?: object, error?: string }>>}
+ * @param {{ matchOnly?: boolean }} [options]
+ * @returns {Promise<Array<{ asin: string, result?: object, error?: string, unmatched?: boolean }>>}
  */
-async function analyzeBatchRemote(payloads) {
+async function analyzeBatchRemote(payloads, options = {}) {
+  const matchOnly = options.matchOnly === true;
   await wakeBackend();
   const base = await getApiBaseUrl();
   const res = await fetch(`${base}/v1/analyze/batch`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items: payloads }),
+    body: JSON.stringify(matchOnly ? { items: payloads, matchOnly } : { items: payloads }),
     signal: AbortSignal.timeout(45_000),
   });
+  if (res.status === 404 && matchOnly) return payloads.map((p) => ({ asin: p.asin, unmatched: true }));
   if (res.status === 404) {
     const results = [];
     for (const payload of payloads) {
@@ -366,7 +372,11 @@ async function analyzeBatchRemote(payloads) {
     return results;
   }
   if (!res.ok) throw new Error((await res.text()) || `API ${res.status}`);
-  return (await res.json()).results || [];
+  const results = (await res.json()).results || [];
+  if (!matchOnly) return results;
+  return results.map((r) =>
+    r.result?.enrichment?.nutritionSource === 'open_food_facts' ? r : { asin: r.asin, unmatched: true }
+  );
 }
 
 /**
@@ -510,7 +520,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'ANALYZE_BATCH' && Array.isArray(message.payloads)) {
     (async () => {
-      const results = await analyzeBatchRemote(message.payloads);
+      const results = await analyzeBatchRemote(message.payloads, { matchOnly: message.matchOnly === true });
       const titles = new Map(message.payloads.map((p) => [p.asin, p.title]));
       const scored = results.filter((r) => r.asin && r.result);
       for (const r of scored) {

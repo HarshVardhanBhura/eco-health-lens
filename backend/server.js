@@ -105,7 +105,9 @@ const server = createServer(async (req, res) => {
           });
           return;
         }
-        sendJson(res, 200, { results: await analysis.analyzeBatch(items) });
+        sendJson(res, 200, {
+          results: await analysis.analyzeBatch(items, { matchOnly: payload.matchOnly === true }),
+        });
         return;
       }
       const invalid = analysis.validatePayload(payload);

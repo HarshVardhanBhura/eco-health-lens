@@ -3100,10 +3100,12 @@ function startLandingImageWatcher(selectors) {
 // --- listing.js ---
 /**
  * Listing pages (search results, category grids): every product card on screen
- * gets a score, so products can be compared without opening each one. A card's
- * product page is fetched in the background and scored from its text
- * (ingredients, category, materials) by the backend's batch route; pack images
- * are only read (OCR) for a product page the user opens.
+ * gets a score, so products can be compared without opening each one. Cards
+ * whose title the backend's Open Food Facts index recognises score from the
+ * title alone; for the rest, the product page is fetched in the background and
+ * scored from its text (ingredients, category, materials) by the backend's
+ * batch route. Pack images are only read (OCR) for a product page the user
+ * opens.
  */
 const LISTING_CARD_SELECTOR =
   'div[data-component-type="s-search-result"][data-asin], div.s-result-item[data-asin]';
@@ -3117,6 +3119,14 @@ const LISTING_FETCH_CONCURRENCY = 4;
 const LISTING_PAGE_STOP_MARKER = 'id="customerReviews"';
 const LISTING_BATCH_SIZE = 8;
 const LISTING_BATCH_DELAY_MS = 300;
+/** Card titles matched per request (the batch route's limit). */
+const LISTING_MATCH_BATCH_SIZE = 24;
+/**
+ * Cards wait this long for their title match before their product page loads
+ * anyway (a sleeping backend can take a minute to answer); a later answer
+ * still spares the pages not loaded yet.
+ */
+const LISTING_MATCH_WAIT_MS = 3000;
 /** Pause background page loads this long after Amazon answers with a robot check. */
 const LISTING_THROTTLE_BACKOFF_MS = 5 * 60_000;
 
@@ -3127,9 +3137,10 @@ class ListingThrottledError extends Error {}
  *   asin: string,
  *   els: Set<Element>,
  *   title: string,
+ *   brand: string,
  *   thumb: string,
  *   url: string,
- *   state: 'new' | 'waiting' | 'queued' | 'paused' | 'scoring' | 'done' | 'failed',
+ *   state: 'new' | 'matching' | 'waiting' | 'queued' | 'paused' | 'scoring' | 'done' | 'failed',
  *   result?: object | null,
  * }} ListingCard
  */
@@ -3206,6 +3217,7 @@ function scanListing() {
         asin,
         els: new Set(),
         title: listingCardTitle(el),
+        brand: listingCardBrand(el),
         thumb: listingCardThumb(el),
         url: listingCardUrl(el, asin),
         state: 'new',
@@ -3228,6 +3240,17 @@ function listingCardTitle(el) {
   const headings = [...el.querySelectorAll('h2')].map((h) => normalizeText(h.textContent));
   const title = headings.sort((a, b) => b.length - a.length)[0] || el.querySelector('img.s-image')?.getAttribute('alt') || '';
   return normalizeText(title).slice(0, 200);
+}
+
+/**
+ * The brand line grid cards show above the product name, if any.
+ * @param {Element} el
+ */
+function listingCardBrand(el) {
+  const headings = [...el.querySelectorAll('h2')].map((h) => normalizeText(h.textContent)).filter(Boolean);
+  if (headings.length < 2) return '';
+  const brand = headings.sort((a, b) => a.length - b.length)[0];
+  return brand.length <= 40 ? brand : '';
 }
 
 /** @param {Element} el */
@@ -3269,17 +3292,67 @@ async function loadStoredListingResults(cards) {
     asins: cards.map((c) => c.asin),
   });
   const stored = response?.results || {};
+  /** @type {ListingCard[]} */
+  const unscored = [];
   for (const card of cards) {
     if (stored[card.asin]) {
       card.result = stored[card.asin];
       card.state = 'done';
+      renderListingCard(card);
     } else {
+      unscored.push(card);
+    }
+  }
+  if (unscored.length) matchListingTitles(unscored);
+  scheduleListingSummary();
+}
+
+/**
+ * Score cards from their title alone where the backend's Open Food Facts index
+ * recognises it; the others load their product page once near the screen.
+ * @param {ListingCard[]} cards
+ */
+function matchListingTitles(cards) {
+  for (const card of cards) {
+    card.state = 'matching';
+    renderListingCard(card);
+  }
+  const release = () => {
+    for (const card of cards) {
+      if (card.state !== 'matching') continue;
       card.state = 'waiting';
       for (const el of card.els) listing.visibility?.observe(el);
     }
-    renderListingCard(card);
+  };
+  const timer = setTimeout(release, LISTING_MATCH_WAIT_MS);
+  const requests = [];
+  for (let i = 0; i < cards.length; i += LISTING_MATCH_BATCH_SIZE) {
+    const payloads = cards.slice(i, i + LISTING_MATCH_BATCH_SIZE).map((card) => ({
+      retailer: 'amazon_in',
+      asin: card.asin,
+      url: card.url,
+      title: card.title,
+      brand: card.brand || undefined,
+    }));
+    const request = sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads, matchOnly: true }).then((response) => {
+      for (const { asin, result } of response?.results || []) {
+        const card = listing.cards.get(asin);
+        if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
+        for (const el of card.els) listing.visibility?.unobserve(el);
+        const queued = listing.fetchQueue.indexOf(card);
+        if (queued !== -1) listing.fetchQueue.splice(queued, 1);
+        card.result = result;
+        card.state = 'done';
+        renderListingCard(card);
+      }
+      scheduleListingSummary();
+    });
+    requests.push(request);
   }
-  scheduleListingSummary();
+  Promise.all(requests).finally(() => {
+    clearTimeout(timer);
+    release();
+  });
 }
 
 /** @param {IntersectionObserverEntry[]} entries */
@@ -3308,11 +3381,14 @@ function pumpListingFetches() {
     listing.activeFetches++;
     fetchListingPayload(card)
       .then((payload) => {
+        // Matched by its title while the page loaded.
+        if (card.state === 'done') return;
         card.state = 'scoring';
         listing.pending.push(payload);
         scheduleListingBatch();
       })
       .catch((e) => {
+        if (card.state === 'done') return;
         if (e instanceof ListingThrottledError) {
           pauseListingFetches(card);
           return;

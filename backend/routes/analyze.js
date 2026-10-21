@@ -243,8 +243,13 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
       sharedLabel: true,
     };
   }
+  // A search card carries no breadcrumb ("Nagpur Aloo Bhujia" names no food
+  // word); there a brand + name match is itself the sign that it is food.
   const nameMatch =
-    likelyFood && !produce.isProduce && !richPageData && !offHasUsableNutrition(offHit?.product)
+    (likelyFood || !payload.category) &&
+    !produce.isProduce &&
+    !richPageData &&
+    !offHasUsableNutrition(offHit?.product)
       ? matchByName({ title: payload.title, brand: payload.brand })
       : null;
   /** Matched by brand + name: no barcode vouches for it, so the pack's own label read wins. */
@@ -649,10 +654,14 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
 /**
  * Fast tier for listing pages: scores many products from their page data alone
  * (no pack-image OCR), so every card on screen gets a score within seconds.
+ * matchOnly is for search cards before their product page is loaded: an item
+ * is scored only when the local Open Food Facts index recognises its title and
+ * brand, and the rest come back { unmatched: true } for the client to load.
  * @param {object[]} items product payloads
- * @returns {Promise<Array<{ asin: string | null, result?: object, error?: string }>>}
+ * @param {{ matchOnly?: boolean }} [options]
+ * @returns {Promise<Array<{ asin: string | null, result?: object, error?: string, unmatched?: true }>>}
  */
-export async function analyzeBatch(items) {
+export async function analyzeBatch(items, options = {}) {
   const results = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -665,8 +674,17 @@ export async function analyzeBatch(items) {
         continue;
       }
       try {
+        if (options.matchOnly && !matchByName({ title: item.title, brand: item.brand })) {
+          results[i] = { asin: item.asin, unmatched: true };
+          continue;
+        }
         const page = { ...item, productImageBuffers: undefined, forceRefresh: undefined, skipImageOcr: true };
-        results[i] = { asin: item.asin, result: await analyzeProduct(page) };
+        const result = await analyzeProduct(page);
+        // The analysis can still turn the match down (produce, non-food).
+        results[i] =
+          options.matchOnly && result.enrichment?.nutritionSource !== 'open_food_facts'
+            ? { asin: item.asin, unmatched: true }
+            : { asin: item.asin, result };
       } catch (e) {
         console.error(e);
         results[i] = { asin: item.asin, error: 'Analysis failed' };
@@ -775,7 +793,7 @@ export async function registerAnalyzeRoutes(fastify) {
     if (!Array.isArray(items) || !items.length || items.length > MAX_BATCH_ITEMS) {
       return reply.code(400).send({ error: `items must be an array of 1–${MAX_BATCH_ITEMS} products` });
     }
-    return { results: await analyzeBatch(items) };
+    return { results: await analyzeBatch(items, { matchOnly: request.body.matchOnly === true }) };
   });
 
   fastify.post('/v1/jobs', async (request, reply) => {
