@@ -30,10 +30,12 @@ import {
 import { createMemoizedOcrWorker, createOcrMemo } from '../services/ocrMemo.js';
 import { mergeProductData } from '../services/merge.js';
 import { isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
-import { cacheKey } from '../services/cache.js';
+import { cacheKey, setCached } from '../services/cache.js';
 import { createOcrLimiter } from '../services/ocrLimiter.js';
 import { cgroupCpuShare } from '../services/ocrTiming.js';
 import { detectProduce } from '../scoring/produce.js';
+import { matchByBarcode, matchByName, normalizeBarcode } from '../services/offIndex.js';
+import { readGalleryLabel, sharedLabelKey, galleryImageIds } from '../services/sharedLabels.js';
 import { analyzeBatch, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
 import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
@@ -388,6 +390,170 @@ async function runOcrLimiterTests() {
     })
     .catch(() => {});
   expect('failed job frees its slot', (await failing.run(async () => 'ok')) === 'ok');
+}
+
+/**
+ * Local Open Food Facts index (test/data/off-index-sample.json): a listing is
+ * only matched to the same product line and flavour, never to a vague,
+ * implausible or ambiguous entry.
+ */
+async function runOffIndexTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`Open Food Facts index — ${label}`);
+    }
+  };
+  const listing = (asin, extra) => ({
+    retailer: 'amazon_in',
+    asin,
+    url: `https://www.amazon.in/dp/${asin}`,
+    category: 'Grocery & Gourmet Foods > Snack Foods > Chips',
+    ...extra,
+  });
+  const [byName, byBarcode] = await analyzeBatch([
+    listing('B0OFFNAME1', { title: "Lay's Potato Chips - India's Magic Masala, 52g" }),
+    listing('B0OFFCODE1', { title: 'Bhujia 200g', barcode: '8904004400762' }),
+  ]);
+  expect(
+    'a listing matched by name scores from Open Food Facts',
+    byName.result?.enrichment?.nutritionSource === 'open_food_facts' && byName.result.enrichment.offMatchedBy === 'name'
+  );
+  expect('a name match is never high confidence', byName.result?.confidence === 'medium');
+  expect(
+    'a page barcode resolves from the local index',
+    byBarcode.result?.enrichment?.offMatchedBy === 'barcode' && byBarcode.result.enrichment.offProductName === 'Aloo Bhujia'
+  );
+  const name = (listing) => matchByName(listing)?.entry.name ?? null;
+
+  expect('EAN-13 barcode', matchByBarcode('8904004400762')?.entry.name === 'Aloo Bhujia');
+  expect('UPC-A barcode gets its leading zero', matchByBarcode('012345678905')?.entry.name === 'Original Wafers');
+  expect('GTIN-14 normalises to EAN-13', normalizeBarcode('08904004400762') === '8904004400762');
+  expect('unknown barcode', matchByBarcode('8900000000000') === null);
+  expect('a row with no brand or name still serves its barcode', matchByBarcode('8902080000016') !== null);
+
+  expect(
+    'flavour in the product name',
+    name({ title: "Lay's Potato Chips - India's Magic Masala, 52g" }) === "India's Magic Masala Potato Chips"
+  );
+  expect(
+    'the other flavour',
+    name({ title: "Lay's Potato Chips - Classic Salted, 80gm/82gm (Weight May Vary)" }) === 'Classic Salted Potato Chips'
+  );
+  expect('a flavour the index lacks matches nothing', name({ title: "Lay's Sizzlin' Hot Potato Chips 52g" }) === null);
+  expect(
+    'per-serving energy filed as per 100 g is rejected',
+    name({ title: "Lay's American Style Cream & Onion Potato Chips, 52g" }) === null
+  );
+  expect('spelling variants', name({ title: "Haldiram's Namkeen - Aloo Bhujiya, 400g" }) === 'Aloo Bhujia');
+  expect('a vague entry ("Namkeen") never matches', name({ title: "Haldiram's Namkeen - Khatta Meetha, 200g" }) === null);
+  expect('brand from the byline', name({ title: 'Nagpur Aloo Bhujia 1kg', brand: "Haldiram's" }) === 'Aloo Bhujia');
+  expect(
+    'words in the marketing tail cannot pick another product line',
+    name({ title: 'Pintola High Protein Fruit & Nut Muesli 400g | with Peanut Butter, Organic Jaggery' }) === null
+  );
+  expect('combos match nothing', name({ title: "Haldiram's Combo Pack - Aloo Bhujia + Navrattan" }) === null);
+  expect('near-tie with different nutrition is ambiguous', name({ title: 'Crax Corn Rings Masala 100g' }) === null);
+  expect('another brand never matches', name({ title: 'Bikaji Aloo Bhujia 400g' }) === null);
+  expect(
+    'a dark chocolate never takes a milk chocolate table',
+    name({ title: 'Amul India Twilight Tryst Dark Chocolate, 125gm' }) === null
+  );
+  expect(
+    'sugar-free listing gets the sugar-free table',
+    name({ title: 'Nutrico Sugar Free Digestive Biscuits 100g' }) === 'Sugar Free Digestive Biscuits'
+  );
+  expect(
+    'regular listing never gets the sugar-free table',
+    name({ title: 'Nutrico Digestive Biscuits 250g | High Fibre' }) === 'Digestive Biscuits'
+  );
+}
+
+/**
+ * Shared label reads come only from images the server fetched itself, keyed by
+ * the gallery's image IDs.
+ */
+async function runSharedLabelTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`shared labels — ${label}`);
+    }
+  };
+  const ids = ['71FNW0GeB0L', '81Zt3VP1lYL', '71vr11S1v5L'];
+  expect('gallery IDs are validated', galleryImageIds({ galleryImageIds: [...ids, '../etc', 'a b', 42] }).length === 3);
+  expect('one image is too little to identify a product', sharedLabelKey(['71FNW0GeB0L']) === null);
+  expect('order is part of the key', sharedLabelKey(ids) !== sharedLabelKey([...ids].reverse()));
+
+  const fetched = [];
+  const fetchImage = async (url) => {
+    fetched.push(url);
+    return { buffer: Buffer.from(url), contentType: 'image/jpeg' };
+  };
+  const viaBarcode = await readGalleryLabel(ids, {
+    fetchImage,
+    decodeBarcodes: async (buffer) => (buffer.toString().includes(ids[1]) ? ['8904004400762'] : []),
+    lookupBarcode: async ([code]) => ({
+      barcode: code,
+      product: { nutriments: { 'energy-kcal_100g': 584, proteins_100g: 11.6, sugars_100g: 2.6 } },
+    }),
+    readLabel: async () => {
+      throw new Error('OCR should not run when the barcode is known');
+    },
+  });
+  expect(
+    'a pack barcode Open Food Facts knows',
+    viaBarcode.source === 'open_food_facts' && viaBarcode.offCode === '8904004400762' && viaBarcode.imageId === ids[1]
+  );
+  expect(
+    'images come from Amazon by ID only',
+    fetched.length === 3 && fetched.every((u) => /^https:\/\/m\.media-amazon\.com\/images\/I\/[A-Za-z0-9]+\._UX1500_\.jpg$/.test(u))
+  );
+
+  let ocrInput = null;
+  const viaOcr = await readGalleryLabel(ids, {
+    fetchImage,
+    decodeBarcodes: async () => [],
+    lookupBarcode: async () => null,
+    readLabel: async (_images, options) => {
+      ocrInput = options.imageBuffers;
+      return {
+        nutrition: { energy_kcal: 480, protein_g: 9, carbs_g: 62, sugar_g: 21, fat_g: 21, saturated_fat_g: 10 },
+        nutritionConfident: true,
+        ingredientsText: 'Wheat flour, sugar, palm oil',
+        bestNutritionImageId: ids[2],
+        ocrImageCount: 3,
+      };
+    },
+  });
+  expect('a confident table read', viaOcr.source === 'label_ocr' && viaOcr.nutrition?.energy_kcal === 480);
+  expect('OCR reads the fetched images', ocrInput?.length === 3 && ocrInput.every((b) => b.url.startsWith('https://m.media-amazon.com/')));
+  const unsure = await readGalleryLabel(ids, {
+    fetchImage,
+    decodeBarcodes: async () => [],
+    lookupBarcode: async () => null,
+    readLabel: async () => ({ nutrition: { energy_kcal: 480 }, nutritionConfident: false }),
+  });
+  expect('an unsure read is not shared', unsure.source === 'none');
+
+  // A stored read serves every listing of that exact gallery, and only it.
+  const listing = (gallery) => ({
+    retailer: 'amazon_in',
+    asin: 'B0SHARED01',
+    url: 'https://www.amazon.in/dp/B0SHARED01',
+    title: 'Brandless Cream Biscuits 150g',
+    category: 'Grocery & Gourmet Foods > Biscuits & Cookies',
+    galleryImageIds: gallery,
+  });
+  setCached(sharedLabelKey(ids), { ...viaOcr, readAt: Date.now() });
+  const [same, other] = await analyzeBatch([listing(ids), { ...listing([...ids.slice(0, 2), '61otherIMG1L']), asin: 'B0SHARED02' }]);
+  expect(
+    'listing scores use the shared read',
+    same.result?.enrichment?.sharedLabel === true && same.result.enrichment.nutritionSource === 'label_ocr'
+  );
+  expect('a different gallery does not', other.result?.enrichment?.sharedLabel === false);
 }
 
 /** Page-text-only estimates (listing pages) must stay physically plausible and comparable. */
@@ -755,6 +921,8 @@ runCacheKeyTests();
 runCorsPolicyTests();
 runProduceDetectionTests();
 runEstimateSanityTests();
+await runOffIndexTests();
+await runSharedLabelTests();
 runCpuShareTests();
 await runOcrLimiterTests();
 await runBatchAndJobTests();

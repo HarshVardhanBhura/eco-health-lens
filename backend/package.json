@@ -9,7 +9,10 @@
     "start:fastify": "node server-fastify.js",
     "dev": "node --watch server.js",
     "test": "node test/run-product-tests.mjs",
-    "test:live": "node test/run-product-tests.mjs --live"
+    "test:live": "node test/run-product-tests.mjs --live",
+    "build:off-index": "node scripts/build-off-india-index.mjs export",
+    "build:off-index:api": "node scripts/build-off-india-index.mjs api",
+    "build:off-index:fast": "node scripts/build-off-india-index.mjs search"
   },
   "engines": {
     "node": "20.x"

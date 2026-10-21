@@ -79,6 +79,7 @@ natural sugar) rather than penalising the score.
 | `OCR_JOB_BUDGET_MS` | `60000 × OCR_TIME_SCALE`, max 240000 | OCR time a background deep-analysis job (`POST /v1/jobs`) may spend. |
 | `OCR_JOB_QUEUE` | `4` | Deep-analysis jobs allowed to wait for an OCR slot (each holds its pack images); beyond that `POST /v1/jobs` returns `503`. |
 | `MAX_BODY_BYTES` | `33554432` (32 MB) | Largest accepted request body; larger ones get `413`. |
+| `OFF_INDEX_FILE` | `data/off-india.json.gz` | Local Open Food Facts index used for barcode and brand + name matching. |
 
 The backend cache is keyed on the full request content (page data and images; the page URL is
 ignored), so a stored result is only reused for an identical request — never served to a
@@ -210,12 +211,43 @@ edit backend → npm test locally → commit → push main
 **Search and category pages.** Every product card gets a badge, so products can be compared
 without opening each one. When a card comes near the screen, the extension fetches its product
 page in the background (same origin, up to 4 at a time, stopping the download at the reviews) and
-scores the page text — ingredients, category, materials — through `POST /v1/analyze/batch`. No pack
-images are read here, so most food scores are estimates (marked ≈). The floating **Compare**
-button, or any badge, opens the side panel with every product on the page ranked by score.
-Scores are cached for 3 days, and a product already opened on its own page shows that (better)
-result instead. If Amazon answers a background load with a robot check, loading pauses for
-5 minutes.
+scores it through `POST /v1/analyze/batch`. No pack images are read there; a card gets real
+nutrition from, in order:
+
+1. **A barcode** listed on the product page, looked up in the local Open Food Facts index, then
+   the live Open Food Facts API.
+2. **A shared pack-label read** for that product (below).
+3. **A brand + name match** in the local Open Food Facts index. The listing's product name must be
+   explained by the Open Food Facts name (so a flavour never borrows another flavour's table);
+   vague entries ("Namkeen"), combos, implausible energy values and ambiguous near-ties match
+   nothing. Name matches are labelled as such and never get "high" confidence.
+
+Anything else is an estimate from the page text (marked ≈). The floating **Compare** button, or
+any badge, opens the side panel with every product on the page, ranked by score — scores from
+nutrition data and estimates rank separately. Scores are cached for 3 days, and a product already
+opened on its own page shows that (better) result instead. If Amazon answers a background load
+with a robot check, loading pauses for 5 minutes.
+
+**Local Open Food Facts index** (`backend/data/off-india.json.gz`): products sold in India, or
+with an Indian (890) barcode, that have nutrition values — matched with no network call. Refresh
+it from `backend/` with:
+
+| Command | Source | Notes |
+|---------|--------|-------|
+| `npm run build:off-index` | Open Food Facts' full data export, streamed once | ~1.5 GB download (refreshed daily by Open Food Facts); complete and unthrottled; nothing but the index is written to disk |
+| `npm run build:off-index:api` | Main API + search service | Small download, but limited to 10 searches a minute and often answering 503, so a full crawl can take hours; resumable |
+| `npm run build:off-index:fast` | search.openfoodfacts.org | ~2 minutes; ~2.7k products, without ingredient lists |
+
+A failed or partial download never replaces the current index. Data © Open Food Facts
+contributors, licensed under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/);
+the side panel credits it wherever its data is shown.
+
+**Shared pack-label reads.** When anyone opens a product page, the server later (when its OCR
+slot is idle) reads that product's label from its gallery images — a pack barcode Open Food
+Facts knows, otherwise the nutrition table via OCR — and every user's listing scores use the
+result. Only images the server fetches itself from Amazon's CDN are read, never anything a
+client uploaded, and reads are keyed by the gallery's image IDs (Amazon image IDs are
+content-addressed), so no client can change what another product shows.
 
 **Product pages.** The page-text score shows first (well under a second once the server is awake).
 The pack-label read (barcode → Open Food Facts, then OCR) runs as a background job
@@ -255,8 +287,8 @@ finishes.
 ## Known limitations
 
 - Amazon India only (`/dp/`, `/gp/product/`, and search / category listings)
-- Listing scores use page text only: Amazon rarely lists nutrition outside pack photos, so most
-  food scores on a listing are category or ingredient estimates (≈) until the product page is opened
+- Listing scores read no pack photos: products without a listed barcode, a shared label read or an
+  Open Food Facts name match (many small brands) show category or ingredient estimates (≈)
 - Server-side Tesseract misreads many label photos (dark panels, small print); a label read can
   finish and still find no table
 - DOM selectors may break when Amazon changes layout

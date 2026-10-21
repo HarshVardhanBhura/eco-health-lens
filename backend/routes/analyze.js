@@ -1,5 +1,7 @@
 import { randomUUID } from 'crypto';
 import { fetchFirstByBarcodes } from '../services/openFoodFacts.js';
+import { matchByName, offIndexVersion, offProductFromEntry } from '../services/offIndex.js';
+import { getSharedLabel, scheduleSharedLabelRead } from '../services/sharedLabels.js';
 import { extractBarcodesFromBuffers, offHasUsableNutrition } from '../services/barcodeScan.js';
 import { extractFromProductImages } from '../services/imageOcr.js';
 import { mergeProductData } from '../services/merge.js';
@@ -81,6 +83,8 @@ function computeConfidence(merged, sources) {
   if (hasInferredNutrition && !hasOff && !hasImageNutrition) {
     return richIngredients ? 'medium' : 'low';
   }
+  // Matched by brand + name, not barcode: very likely the same product, never certain.
+  if (hasOff && merged.offMatchedBy === 'name') return hasCore ? 'medium' : 'low';
   // Sparse OFF stubs (energy+fat only) must not look "medium/high".
   if (hasOff && hasCore && hasIngredients) return 'high';
   if ((hasImageNutrition || hasCore) && hasIngredients) return 'high';
@@ -105,11 +109,20 @@ function computeConfidence(merged, sources) {
  */
 
 /**
+ * Result cache key: the request's content plus the Open Food Facts index
+ * build, so a refreshed index re-scores products instead of serving old matches.
+ * @param {object} payload
+ */
+function resultKey(payload) {
+  return `${cacheKey(payload)}:off-${offIndexVersion() || 'none'}`;
+}
+
+/**
  * @param {object} payload
  * @param {AnalyzeOptions} [options]
  */
 export async function analyzeProduct(payload, options = {}) {
-  const key = cacheKey(payload);
+  const key = resultKey(payload);
   // A manual retry (forceRefresh) or a targeted gallery-image re-analysis must
   // re-run rather than return a previously cached (possibly weak) result.
   const bypassCache = payload.forceRefresh === true || payload.ocrSelectedOnly === true;
@@ -203,6 +216,48 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     }
   }
 
+  // Instant sources of real label values, needing no image work (all a listing
+  // card gets): a pack read other users' visits established for this exact
+  // gallery — derived by the server from Amazon's own images, see
+  // sharedLabels.js — then the local Open Food Facts index by brand + name.
+  // A selected gallery image asks for this pack's own label to be read.
+  const readOwnLabel = payload.ocrSelectedOnly === true || payload.forceImageOcr === true;
+  const shared =
+    likelyFood && !produce.isProduce && !offHasUsableNutrition(offHit?.product)
+      ? getSharedLabel(payload)
+      : null;
+  if (shared?.offCode) {
+    const sharedOff = await fetchFirstByBarcodes([shared.offCode]);
+    if (sharedOff) offHit = { ...sharedOff, matchedBy: 'pack_barcode' };
+  } else if (shared?.nutrition && !readOwnLabel) {
+    imageData = {
+      ...(imageData || {}),
+      sources: ['product_image_ocr'],
+      nutrition: shared.nutrition,
+      nutritionConfident: true,
+      ingredientsText: shared.ingredientsText || '',
+      text: '',
+      ocrAttempted: true,
+      ocrImageCount: shared.imageCount || 0,
+      bestNutritionImageId: shared.imageId ?? null,
+      sharedLabel: true,
+    };
+  }
+  const nameMatch =
+    likelyFood && !produce.isProduce && !richPageData && !offHasUsableNutrition(offHit?.product)
+      ? matchByName({ title: payload.title, brand: payload.brand })
+      : null;
+  /** Matched by brand + name: no barcode vouches for it, so the pack's own label read wins. */
+  const nameHit = nameMatch
+    ? {
+        product: offProductFromEntry(nameMatch.entry),
+        barcode: null,
+        code: nameMatch.entry.code,
+        matchedBy: 'name',
+      }
+    : null;
+  if (nameHit && !imageData?.nutritionConfident && !readOwnLabel) offHit = nameHit;
+
   let offProduct = offHit?.product || null;
   const offSufficient = offHasUsableNutrition(offProduct);
 
@@ -210,6 +265,7 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     !skipHeavyOcr &&
     !richPageData &&
     !offSufficient &&
+    !imageData?.sharedLabel &&
     !(produce.isProduce && !offHit) &&
     (likelyFood ||
       payload.ocrSelectedOnly === true ||
@@ -242,10 +298,14 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
       offProduct = offHit?.product || offProduct;
     }
   }
+  if (nameHit && !offHasUsableNutrition(offHit?.product) && !imageData?.nutritionConfident) {
+    offHit = nameHit;
+  }
 
   offProduct = offHit?.product || offProduct;
 
   const { merged, sources } = await mergeProductData(payload, offProduct, imageData);
+  if (offProduct && offHit?.matchedBy === 'name') merged.offMatchedBy = 'name';
 
   // Pack barcode from gallery OCR beats a page-text EAN that missed OFF.
   if (offHit?.barcode && merged.barcode && offHit.barcode !== merged.barcode) {
@@ -519,6 +579,11 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     barcode: merged.barcode || offHit?.barcode || null,
     barcodesTried: [...new Set(barcodesToTry)],
     offMatched: Boolean(offProduct),
+    // 'barcode' (page or pack), 'pack_barcode' (shared gallery read) or 'name'.
+    offMatchedBy: offProduct ? offHit?.matchedBy || 'barcode' : null,
+    offProductName: offProduct?.product_name || null,
+    offCode: offProduct ? offHit?.code || offHit?.barcode || null : null,
+    sharedLabel: Boolean(imageData?.sharedLabel),
     offNutritionSparse: Boolean(merged.offNutritionSparse),
     nutritionComplete: hasCoreNutritionForScore(merged.nutrition),
     ocrRan: Boolean(imageData?.sources?.includes('product_image_ocr')),
@@ -624,7 +689,7 @@ const jobIdByKey = new Map();
  */
 export function submitAnalysisJob(payload) {
   pruneJobs();
-  const key = cacheKey(payload);
+  const key = resultKey(payload);
   const same = jobs.get(jobIdByKey.get(key));
   if (same && (same.status === 'queued' || same.status === 'running')) return jobView(same);
   if (same?.status === 'done' && payload.forceRefresh !== true) return jobView(same);
@@ -646,6 +711,12 @@ export function submitAnalysisJob(payload) {
     .then((result) => {
       job.status = 'done';
       job.result = result;
+      // Let every user's listing scores use this product's pack data, read by
+      // the server from Amazon's own images — unless it came from the page's
+      // own barcode, which listing cards already see.
+      const fromPageBarcode =
+        result?.enrichment?.offMatchedBy === 'barcode' && result.enrichment.barcode === payload.barcode;
+      if (result?.productType !== 'non_food' && !fromPageBarcode) scheduleSharedLabelRead(payload);
     })
     .catch((e) => {
       job.status = 'error';

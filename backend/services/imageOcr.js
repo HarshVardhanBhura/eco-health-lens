@@ -1088,7 +1088,7 @@ function extractFromImageAltsOnly(images) {
  * @param {string} url
  * @returns {Promise<{ buffer: Buffer, contentType: string } | null>}
  */
-async function fetchImageBuffer(url) {
+export async function fetchImageBuffer(url) {
   try {
     // One timeout across all hops; redirects are followed by hand so each
     // Location is re-checked against the host allowlist.

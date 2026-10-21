@@ -9,6 +9,11 @@ npm test          # offline tier — stored OCR text through the parser (<2s)
 npm run test:live # + live tier — downloads real Amazon images, runs zxing + OCR
 ```
 
+Tests never touch real data: `setup-env.mjs` points the result cache at a temp
+file and the Open Food Facts index at `test/data/off-index-sample.json` (a small
+hand-written sample), so matching results don't change when the real index
+(`data/off-india.json.gz`) is rebuilt.
+
 ## Adding a test product
 
 Create `test/fixtures/<product>.json`:

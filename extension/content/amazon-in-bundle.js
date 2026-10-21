@@ -843,6 +843,38 @@ function extractPackWeight(selectors, doc = document) {
   return undefined;
 }
 
+/**
+ * Brand from the product overview table or the byline ("Visit the MAGGI
+ * Store") — the backend matches Open Food Facts products by brand + name.
+ * @param {Document} [doc]
+ */
+function extractBrand(doc = document) {
+  const overview = normalizeText(doc.querySelector('#productOverview_feature_div tr.po-brand td:last-child')?.textContent);
+  if (overview) return overview.slice(0, 80);
+  return normalizeText(doc.querySelector('#bylineInfo')?.textContent)
+    .replace(/^visit the\s+/i, '')
+    .replace(/\s+store$/i, '')
+    .replace(/^brand:\s*/i, '')
+    .slice(0, 80);
+}
+
+/**
+ * The gallery's image IDs in Amazon's own order (from the page's image data,
+ * identical on the live page and a fetched copy). The backend shares pack-label
+ * reads under this key.
+ * @param {Document} [doc]
+ */
+function extractGalleryImageIds(doc = document) {
+  const html = doc.documentElement?.innerHTML || '';
+  /** @type {string[]} */
+  const ids = [];
+  for (const m of html.matchAll(/"hiRes"\s*:\s*"https:\/\/m\.media-amazon\.com\/images\/I\/([A-Za-z0-9+_-]+)\./g)) {
+    if (!ids.includes(m[1])) ids.push(m[1]);
+    if (ids.length >= 10) break;
+  }
+  return ids;
+}
+
 function extractRawHints(ingredientsText, nutrition, materialsText) {
   return {
     hasNutrition: Boolean(nutrition && Object.keys(nutrition).length > 1),
@@ -2267,13 +2299,17 @@ function buildPayload(selectorRegistry, doc = document, href = window.location.h
   const productImages = live ? extractProductImages(doc) : [];
   const selectedImageUrl = live ? getActiveGalleryImageUrl() : '';
   const rawHints = extractRawHints(ingredientsText, nutrition, materialsText);
+  const brand = extractBrand(doc);
+  const galleryImageIds = extractGalleryImageIds(doc);
 
   return {
     retailer: 'amazon_in',
     asin,
     url: href,
     title,
+    brand: brand || undefined,
     category,
+    galleryImageIds: galleryImageIds.length ? galleryImageIds : undefined,
     barcode: barcode || undefined,
     ingredientsText: ingredientsText || undefined,
     materialsText: materialsText || undefined,
@@ -3405,6 +3441,19 @@ function comparableScore(result) {
   return { kind: null, score: null, grade: null };
 }
 
+/**
+ * Where a score's nutrition came from, for the compare list.
+ * @param {object | null | undefined} result
+ * @returns {'label' | 'off' | 'estimate' | null}
+ */
+function listingDataSource(result) {
+  const source = result?.enrichment?.nutritionSource;
+  if (source === 'label_ocr' || source === 'pack_label_partial') return 'label';
+  if (source === 'open_food_facts') return 'off';
+  if (result && (result.estimated || result.health?.estimated || result.eco?.estimated)) return 'estimate';
+  return null;
+}
+
 /** @param {ListingCard} card */
 function listingBadgeView(card) {
   if (card.state === 'done' && card.result) {
@@ -3514,7 +3563,7 @@ function publishListingSummary() {
       score,
       grade,
       estimated: Boolean(r && (r.estimated || r.health?.estimated || r.eco?.estimated)),
-      fromLabel: r?.enrichment?.nutritionSource === 'label_ocr' || r?.enrichment?.offMatched === true,
+      source: listingDataSource(r),
     };
   });
   // Scans run after every DOM change — including this pill's own — so only

@@ -1,4 +1,5 @@
 import { isValidEan13 } from '../scoring/nutritionParse.js';
+import { matchByBarcode, offProductFromEntry } from './offIndex.js';
 
 const OFF_BASE = 'https://world.openfoodfacts.org/api/v2/product';
 
@@ -26,8 +27,12 @@ export async function fetchFirstByBarcodes(barcodes) {
     return (order.get(a) ?? 0) - (order.get(b) ?? 0);
   });
   for (const barcode of unique) {
+    // The local index (Indian products with a full nutrition table) answers
+    // without a network call; the live API covers everything else.
+    const local = matchByBarcode(barcode);
+    if (local) return { product: offProductFromEntry(local.entry), barcode, matchedBy: 'barcode' };
     const product = await fetchByBarcode(barcode);
-    if (product) return { product, barcode };
+    if (product) return { product, barcode, matchedBy: 'barcode' };
   }
   return null;
 }

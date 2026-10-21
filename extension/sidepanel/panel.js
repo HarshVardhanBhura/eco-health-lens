@@ -470,7 +470,14 @@ function render(result) {
   if (result.sources?.length) sourceBits.push(`Sources: ${result.sources.join(', ')}`);
   const en = result.enrichment;
   if (en) {
-    if (en.offMatched) sourceBits.push('Open Food Facts: matched');
+    if (en.offMatched) {
+      const entry = en.offProductName ? ` (“${en.offProductName}”)` : '';
+      sourceBits.push(
+        en.offMatchedBy === 'name'
+          ? `Open Food Facts: matched by brand and name${entry} — check it's this product`
+          : `Open Food Facts: matched by barcode${entry}`
+      );
+    }
     else if (en.barcodesTried?.length)
       sourceBits.push(`Open Food Facts: no match (${en.barcodesTried.length} barcode(s) tried)`);
   }
@@ -484,9 +491,11 @@ function render(result) {
     if (p.sugar_g != null) bits.push(`${p.sugar_g}g sugar`);
     if (bits.length) sourceBits.push(`Label nutrition: ${bits.join(', ')}`);
   }
+  if (en?.sharedLabel) sourceBits.push('Nutrition read from this product’s pack photos');
   if (en?.bestNutritionImageId) {
     sourceBits.push(`From image: ${en.bestNutritionImageId}`);
   }
+  if (en?.offMatched) sourceBits.push('Nutrition data © Open Food Facts contributors (ODbL)');
   if (en?.autoNutritionOcr && en?.labelTableDetected !== false) {
     sourceBits.push('Nutrition: auto-read from gallery label image');
   }
@@ -641,7 +650,7 @@ let activePanelTabId = null;
 /**
  * @typedef {{ asin: string, title: string, thumb: string, url: string, state: string,
  *   kind: 'health' | 'eco' | null, score: number | null, grade: string | null,
- *   estimated: boolean, fromLabel: boolean }} ListingItem
+ *   estimated: boolean, source: 'label' | 'off' | 'estimate' | null }} ListingItem
  */
 
 /** @type {{ url: string, items: ListingItem[] } | null} product cards on the panel's tab */
@@ -677,7 +686,7 @@ function compareRow(item, rank) {
   meta.className = 'compare-meta';
   meta.textContent = [
     item.grade ? `Grade ${item.grade}` : '',
-    item.fromLabel ? 'pack label read' : item.estimated ? '≈ estimate' : '',
+    { label: 'pack label', off: 'Open Food Facts', estimate: '≈ estimate' }[item.source] || '',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -711,22 +720,25 @@ function renderCompare(listing) {
 
   const items = listing.items || [];
   const byScore = (a, b) => b.score - a.score;
+  const health = items.filter((i) => i.kind === 'health' && i.score != null);
   const groups = [
-    ['Health score — food', items.filter((i) => i.kind === 'health' && i.score != null).sort(byScore), true],
+    // An estimate isn't comparable with a score from real nutrition, so the two rank apart.
+    ['Health score — from nutrition data', health.filter((i) => i.source !== 'estimate').sort(byScore), true],
+    ['Health score — estimated (≈)', health.filter((i) => i.source === 'estimate').sort(byScore), true],
     ['Eco score — other products', items.filter((i) => i.kind === 'eco' && i.score != null).sort(byScore), true],
     ['Not enough data to score', items.filter((i) => i.state === 'done' && i.score == null), false],
     ['Scoring now', items.filter((i) => ['new', 'queued', 'scoring', 'paused'].includes(i.state)), false],
     ['Not loaded yet — scroll to them on the page', items.filter((i) => i.state === 'waiting'), false],
     ['Could not score (tap the badge on the page to retry)', items.filter((i) => i.state === 'failed'), false],
   ];
-  const scored = groups[0][1].length + groups[1][1].length;
+  const scored = items.filter((i) => i.score != null).length;
 
   const conf = $('confidence');
   conf.className = 'confidence';
   conf.textContent = `${scored} of ${items.length} products scored`;
   $('compare-note').textContent =
-    'Scored from each product page’s text (ingredients, category, materials); ≈ marks estimated nutrition. ' +
-    'Open a product to read its pack label for an exact score.';
+    'Nutrition comes from Open Food Facts (matched by barcode or brand and name) or a pack-label read where ' +
+    'available; ≈ marks an estimate from the product page’s text. Opening a product reads its pack label.';
 
   const container = $('compare-groups');
   container.replaceChildren();

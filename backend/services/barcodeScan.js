@@ -56,6 +56,47 @@ function isTrustedBarcode(digits) {
 }
 
 /**
+ * Retail barcodes zxing finds in one image — the decoder only, without the
+ * digit-OCR fallback (too slow and noisy for background gallery scans). On a
+ * whole back-of-pack photo the barcode is often too small to decode, so the
+ * bottom of the pack, where it usually sits, is also tried enlarged.
+ * @param {Buffer} buffer
+ */
+export async function decodeTrustedBarcodes(buffer) {
+  const whole = (await decodeBarcodesWithZxing(buffer)).filter(isTrustedBarcode);
+  if (whole.length) return whole;
+  for (const region of await bottomRegions(buffer)) {
+    const codes = (await decodeBarcodesWithZxing(region)).filter(isTrustedBarcode);
+    if (codes.length) return codes;
+  }
+  return [];
+}
+
+/**
+ * Bottom half, then its right and left quarters at twice the size.
+ * @param {Buffer} buffer
+ * @returns {Promise<Buffer[]>}
+ */
+async function bottomRegions(buffer) {
+  try {
+    const sharp = (await import('sharp')).default;
+    const { width, height } = await sharp(buffer).metadata();
+    if (!width || !height || width < 200 || height < 200) return [];
+    const half = Math.floor(height / 2);
+    const crop = (left, w, scale) =>
+      sharp(buffer)
+        .extract({ left, top: half, width: w, height: height - half })
+        .resize({ width: Math.round(w * scale) })
+        .jpeg({ quality: 92 })
+        .toBuffer();
+    const quarter = Math.floor(width / 2);
+    return await Promise.all([crop(0, width, 1), crop(quarter, width - quarter, 2), crop(0, quarter, 2)]);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Prefer India FMCG EANs (890…) and longer checksum-valid codes.
  * @param {string[]} barcodes
  * @param {{ fromBarcodeRole?: Set<string> }} [opts]
