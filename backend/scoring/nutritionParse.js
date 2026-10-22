@@ -275,10 +275,13 @@ function hasMacroDecimal(n) {
  * @param {string} key
  * @param {Record<string, unknown>} [ctx]
  */
-function pickPer100gRowValue(nums, key, ctx = {}) {
+function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
   if (!nums?.length) return null;
 
-  const decimals = nums.filter((n) => hasMacroDecimal(n) && inRange(key, n));
+  // "12.0" is a column value, never a whole-number % RDA (see writtenDecimals).
+  const isLikelyRda = (n) => !written.has(n) && isLikelyRdaPercent(n, key);
+  const isDecimal = (n) => hasMacroDecimal(n) || written.has(n);
+  const decimals = nums.filter((n) => isDecimal(n) && inRange(key, n));
 
   // FSSAI 3-column rows put per-100g first, and OCR often drops its decimal
   // point (13.8 → 138, 61.2 → 612, 8.2 → 82, 738.4 → 7384). When the first
@@ -377,14 +380,14 @@ function pickPer100gRowValue(nums, key, ctx = {}) {
       first != null &&
       inRange(key, first) &&
       first < 12 &&
-      !isLikelyRdaPercent(first, key) &&
-      !nums.some((n) => n >= 18 && n <= 75 && hasMacroDecimal(n))
+      !isLikelyRda(first) &&
+      !nums.some((n) => n >= 18 && n <= 75 && isDecimal(n))
     ) {
       return first;
     }
     const highDec = decimals.filter((n) => n >= 18 && n <= 75);
     if (highDec.length) return highDec[0];
-    const high = nums.filter((n) => n >= 18 && n <= 75 && !isLikelyRdaPercent(n, key));
+    const high = nums.filter((n) => n >= 18 && n <= 75 && !isLikelyRda(n));
     if (high.length) return high[0];
   }
 
@@ -416,7 +419,7 @@ function pickPer100gRowValue(nums, key, ctx = {}) {
       }
       if (inRange(key, first)) return first;
     }
-    if (inRange(key, first) && !isLikelyRdaPercent(first, key)) return first;
+    if (inRange(key, first) && !isLikelyRda(first)) return first;
     const mid = decimals.filter((n) => n >= 3 && n <= 25);
     if (mid.length) return mid[0];
   }
@@ -427,8 +430,8 @@ function pickPer100gRowValue(nums, key, ctx = {}) {
     if (first != null && Number.isInteger(first) && first >= 50 && first <= 200 && inRange(key, first / 10)) {
       return first / 10;
     }
-    const mid = nums.find((n) => n >= 2 && n <= 40 && !isLikelyRdaPercent(n, key));
-    if (mid != null && (hasMacroDecimal(mid) || mid >= 5)) return mid;
+    const mid = nums.find((n) => n >= 2 && n <= 40 && !isLikelyRda(n));
+    if (mid != null && (isDecimal(mid) || mid >= 5)) return mid;
     const sat = decimals.filter((n) => n >= 2 && n <= 40);
     if (sat.length) return sat[0];
   }
@@ -445,12 +448,12 @@ function pickPer100gRowValue(nums, key, ctx = {}) {
     return decimals[0];
   }
 
-  const lineHasDecimals = nums.some((n) => hasMacroDecimal(n));
+  const lineHasDecimals = nums.some((n) => isDecimal(n));
   const candidates = nums.filter((n) => {
     if (!inRange(key, n)) return false;
     if (key === 'sugar_g' && ctx.carbs_g != null && n > Number(ctx.carbs_g)) return false;
     if (key === 'added_sugar_g' && ctx.sugar_g != null && n > Number(ctx.sugar_g)) return false;
-    if (lineHasDecimals && isLikelyRdaPercent(n, key)) return false;
+    if (lineHasDecimals && isLikelyRda(n)) return false;
     // % RDA bleed onto sugar rows (e.g. saturated-fat 7% misread on sugars line).
     if (
       key === 'sugar_g' &&
@@ -498,6 +501,61 @@ function rowNumberTokens(text) {
 /** @param {string} text */
 function rowNumbers(text) {
   return rowNumberTokens(text).map((t) => parseFloat(t));
+}
+
+/**
+ * Values printed with a decimal point ("12.0"). parseFloat turns them into
+ * whole numbers that look like a % RDA, but they are column values.
+ * @param {string} text
+ */
+function writtenDecimals(text) {
+  return new Set(rowNumberTokens(text).filter((t) => t.includes('.')).map((t) => parseFloat(t)));
+}
+
+/**
+ * Serving size of a dual-column table ("35g (per serve)", "100g 35g").
+ * @param {string} text
+ * @returns {number | null}
+ */
+function servingSizeG(text) {
+  const m =
+    text.match(/(\d{1,3}(?:\.\d+)?)\s*g\s*\(?\s*per\s*serv/i) ||
+    text.match(/\b100\s*g\s*\|?\s*(\d{1,3}(?:\.\d+)?)\s*g\b/i);
+  const grams = m ? parseFloat(m[1]) : NaN;
+  return grams >= 5 && grams < 100 ? grams : null;
+}
+
+/**
+ * A row's numbers, and which were printed with a decimal point. A row whose
+ * per-100g cell OCR read as a dash ("Total Sugars — | 0.7 |") shows only the
+ * serve column: its first number is scaled to 100 g by the table's serving
+ * size, or the row gets no value rather than the serve one.
+ * @param {string} own the row's text (ownRowText)
+ * @param {string} table the table, for its serving size
+ */
+function rowValues(own, table) {
+  const written = writtenDecimals(own);
+  let nums = rowNumbers(own);
+  if (nums.length && /^\s*[—–]\s*(?:\|\s*)?\d/.test(own)) {
+    const serve = servingSizeG(table);
+    nums = serve == null ? [] : [Math.round(((nums[0] * 100) / serve) * 10) / 10];
+    if (nums.length) written.add(nums[0]);
+  }
+  return { nums, written };
+}
+
+/**
+ * Dietary fibre per 100 g as the label lists it (its first column), if it does.
+ * @param {Record<string, unknown>} nutrition
+ * @param {string} text
+ * @returns {number | null}
+ */
+function labelFibreG(nutrition, text) {
+  if (nutrition.fiber_g != null) return Number(nutrition.fiber_g);
+  const m = /(?:dietary\s*)?fib(?:re|er)\b/i.exec(text || '');
+  if (!m) return null;
+  const first = rowNumbers(ownRowText(text.slice(m.index)))[0];
+  return first != null && first <= 50 ? first : null;
 }
 
 /**
@@ -764,9 +822,10 @@ function parseLineBasedNutrition(text) {
       // single-line OCR dumps "Per100" / "5%" / the next row must not supply
       // the value, and a row with no number of its own gets none.
       const m = line.match(re);
-      const nums = rowNumbers(ownRowText(line.slice(m.index), 56)).filter((n) => n !== 100);
+      const row = rowValues(ownRowText(line.slice(m.index), 56), block);
+      const nums = row.nums.filter((n) => n !== 100);
       if (!nums.length) continue;
-      const val = pickPer100gRowValue(nums, key, nutrition);
+      const val = pickPer100gRowValue(nums, key, nutrition, row.written);
       if (val == null) continue;
       nutrition[key] = val;
       // Do not break — pale-slide OCR often dumps every nutrient onto one line.
@@ -1197,7 +1256,9 @@ function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHin
       nutrition.fat_g != null &&
       nutrition.carbs_g != null
     ) {
-      const implied = (e - p * 4 - f * 9) / 4;
+      // Fibre inside the carbs counts ~2 kcal/g, not 4: a label listing 8 g
+      // of it reads 4 g of carbs "too high" against a plain 4/4/9 balance.
+      const implied = (e - p * 4 - f * 9) / 4 + (labelFibreG(nutrition, text) ?? 0) / 2;
       const delta = Math.abs(implied - c);
       if (implied >= 20 && implied <= 85 && delta > 4.5 && delta < 15) {
         nutrition.carbs_g = Math.round(implied * 10) / 10;
@@ -1363,7 +1424,7 @@ function parseSingleColumnUnitTable(text) {
     for (const { re, key, min, max } of rows) {
       if (nutrition[key] != null) continue;
       if (!re.test(line)) continue;
-      const picked = pickPer100gRowValue(nums, key, nutrition);
+      const picked = pickPer100gRowValue(nums, key, nutrition, writtenDecimals(line));
       if (picked != null && picked >= min && picked <= max) {
         nutrition[key] = picked;
         break;
@@ -1411,13 +1472,13 @@ function parseDualColumnPer100g(text) {
     if (!m || nutrition[key] != null) continue;
     // Only digits the row owns: a garbled row with no number of its own
     // (Total Fat) must not take the next row's value (Saturated Fat's 0.0).
-    const nums = rowNumbers(ownRowText(block.slice(m.index ?? 0)));
+    const { nums, written } = rowValues(ownRowText(block.slice(m.index ?? 0)), block);
     if (!nums.length) continue;
     const maxSugar =
       key === 'added_sugar_g' && nutrition.sugar_g != null
         ? Number(nutrition.sugar_g)
         : null;
-    let val = pickPer100gRowValue(nums, key, nutrition);
+    let val = pickPer100gRowValue(nums, key, nutrition, written);
     if (val == null) val = nums[0];
     if (key === 'added_sugar_g' && val >= 10 && maxSugar != null && val / 10 <= maxSugar) {
       val = Math.round((val / 10) * 10) / 10;

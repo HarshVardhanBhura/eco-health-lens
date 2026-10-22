@@ -1,0 +1,48 @@
+{
+  "name": "Troovy The Good Ragi Chips, Masala Punch — 100g / 35g / % RDA table",
+  "asin": "B0DKJVMD1Q",
+  "ocrSamples": [
+    {
+      "label": "full pass: \"12.0\" is the per-100g protein, not a % RDA; the sugar row lost its 100g cell (serve 0.7 at 35g → 2.0); 8g fibre explains the energy gap, so carbs stay 61.1",
+      "text": "\nNutrition Information 35g (per serve)\nNutrient 100g 35g % RDA Adult | % RDA 7-9 yr\nEnergy (kcal) 495.1 173.3 9% 10%\nProtein (g) 12.0 | 4.2 | 8% 18%\nCarbohydrates (g) 611 214 - 16%\nTotal Sugars (g) — | 0.7 | - -\nAdded Sugars (g) 11 0.4 1% 1%\nDietary Fibre (g) 8.0 | 28 | 9% 1%\nTotal Fat (g) 251 8.8 13% 29%\nSaturated Fat (g) 6.3 | 22 | 10% oan Reon,\nTHE ggg,\nTrans Fat (g) 0.0 0.0 0% 0% Rag 0\nly\nSodium (mg) 598.0 | 209.3 | 10% 10% IS\npel’\nMT gy\no>\nt- |",
+      "parsers": [
+        "table",
+        "best"
+      ],
+      "expected": {
+        "energy_kcal": [
+          495.1,
+          0.1
+        ],
+        "protein_g": [
+          12,
+          0.05
+        ],
+        "carbs_g": [
+          61.1,
+          0.05
+        ],
+        "sugar_g": [
+          2,
+          0.05
+        ],
+        "added_sugar_g": [
+          1.1,
+          0.05
+        ],
+        "fat_g": [
+          25.1,
+          0.05
+        ],
+        "saturated_fat_g": [
+          6.3,
+          0.05
+        ],
+        "sodium_mg": [
+          598,
+          0.5
+        ]
+      }
+    }
+  ]
+}

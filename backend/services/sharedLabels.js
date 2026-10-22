@@ -50,13 +50,19 @@ export function galleryImageIds(payload) {
 }
 
 /**
+ * Bump when label reading changes, so reads made by the old parser are redone
+ * (v2: per-100g values printed like "12.0" were taken for % RDA).
+ */
+const LABEL_READ_VERSION = 'v2';
+
+/**
  * @param {string[]} ids
  * @returns {string | null}
  */
 export function sharedLabelKey(ids) {
   // A gallery of one could be a placeholder image shared by many listings.
   if (ids.length < 2) return null;
-  return `label:v1:${createHash('sha256').update(ids.join(',')).digest('hex')}`;
+  return `label:${LABEL_READ_VERSION}:${createHash('sha256').update(ids.join(',')).digest('hex')}`;
 }
 
 /**
