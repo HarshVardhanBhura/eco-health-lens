@@ -226,9 +226,10 @@ route. No pack images are read there; a card gets real nutrition from, in order:
 
 Anything else is an estimate from the page text (marked ≈). The floating **Compare** button, or
 any badge, opens the side panel with every product on the page, ranked by score — scores from
-nutrition data and estimates rank separately. Scores are cached for 3 days, and a product already
-opened on its own page shows that (better) result instead. If Amazon answers a background load
-with a robot check, loading pauses for 5 minutes.
+nutrition data and estimates rank separately. Scores are cached for 3 days, and a product opened
+on its own page shows that (better) result instead — also on a listing that is still open, in
+another tab or reached with Back. If Amazon answers a background load with a robot check, loading
+pauses for 5 minutes.
 
 **Local Open Food Facts index** (`backend/data/off-india.json.gz`): products sold in India, or
 with an Indian (890) barcode, that have nutrition values — matched with no network call. Refresh

@@ -227,7 +227,8 @@ async function setCached(asin, result) {
 
 /**
  * Best stored result per ASIN: a product-page analysis (may have read the pack
- * label) wins over a listing-card score.
+ * label) wins over a listing-card score. `_storedAt` tells a listing whether a
+ * product page has been analysed again since.
  * @param {string[]} asins
  * @returns {Promise<Record<string, object>>}
  */
@@ -242,9 +243,9 @@ async function getStoredResults(asins) {
     const product = data[CACHE_PREFIX + asin];
     const card = data[LISTING_PREFIX + asin];
     if (product && now - product.ts <= CACHE_TTL_MS) {
-      out[asin] = { ...product.result, _source: 'product' };
+      out[asin] = { ...product.result, _source: 'product', _storedAt: product.ts };
     } else if (card && now - card.ts <= LISTING_TTL_MS) {
-      out[asin] = { ...card.result, _source: 'listing' };
+      out[asin] = { ...card.result, _source: 'listing', _storedAt: card.ts };
     }
   }
   return out;

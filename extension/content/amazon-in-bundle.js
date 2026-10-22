@@ -3194,6 +3194,19 @@ function startListingMode() {
       clearTimeout(scanTimer);
       scanTimer = setTimeout(scanListing, 400);
     }).observe(document.body, { childList: true, subtree: true });
+    // A product page opened from here may have read its pack label since:
+    // Back restores this page as it was (back-forward cache), another tab
+    // leaves it open, so look again when it is shown and when a result lands.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshListingFromProductPages();
+    });
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted) refreshListingFromProductPages();
+    });
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      const productResult = Object.keys(changes).some((k) => k.startsWith('analysis:') && !k.endsWith(':index'));
+      if (area === 'local' && productResult) refreshListingFromProductPages();
+    });
   }
   scanListing();
 }
@@ -3295,6 +3308,7 @@ async function loadStoredListingResults(cards) {
   /** @type {ListingCard[]} */
   const unscored = [];
   for (const card of cards) {
+    if (card.state === 'done') continue;
     if (stored[card.asin]) {
       card.result = stored[card.asin];
       card.state = 'done';
@@ -3338,12 +3352,7 @@ function matchListingTitles(cards) {
       for (const { asin, result } of response?.results || []) {
         const card = listing.cards.get(asin);
         if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
-        for (const el of card.els) listing.visibility?.unobserve(el);
-        const queued = listing.fetchQueue.indexOf(card);
-        if (queued !== -1) listing.fetchQueue.splice(queued, 1);
-        card.result = result;
-        card.state = 'done';
-        renderListingCard(card);
+        settleListingCard(card, result);
       }
       scheduleListingSummary();
     });
@@ -3353,6 +3362,39 @@ function matchListingTitles(cards) {
     clearTimeout(timer);
     release();
   });
+}
+
+/**
+ * A card scored from elsewhere (its title, its product page) needs no page
+ * load of its own.
+ * @param {ListingCard} card
+ * @param {object} result
+ */
+function settleListingCard(card, result) {
+  for (const el of card.els) listing.visibility?.unobserve(el);
+  const queued = listing.fetchQueue.indexOf(card);
+  if (queued !== -1) listing.fetchQueue.splice(queued, 1);
+  card.result = result;
+  card.state = 'done';
+  renderListingCard(card);
+}
+
+/**
+ * Cards whose product page has been analysed since they scored take that
+ * analysis: it may have read the pack label.
+ */
+async function refreshListingFromProductPages() {
+  const cards = [...listing.cards.values()].filter((c) => [...c.els].some((el) => el.isConnected));
+  if (!cards.length) return;
+  const response = await sendRuntimeMessage({ type: 'GET_LISTING_CACHE', asins: cards.map((c) => c.asin) });
+  let updated = false;
+  for (const card of cards) {
+    const stored = response?.results?.[card.asin];
+    if (stored?._source !== 'product' || stored._storedAt === card.result?._storedAt) continue;
+    settleListingCard(card, stored);
+    updated = true;
+  }
+  if (updated) scheduleListingSummary();
 }
 
 /** @param {IntersectionObserverEntry[]} entries */
@@ -3485,7 +3527,8 @@ async function sendListingBatch(payloads) {
   const byAsin = new Map((response?.results || []).map((r) => [r.asin, r.result]));
   for (const payload of payloads) {
     const card = listing.cards.get(payload.asin);
-    if (!card) continue;
+    // Its product page was analysed while this card's page was being read.
+    if (!card || card.result?._source === 'product') continue;
     card.result = byAsin.get(payload.asin) || null;
     card.state = card.result ? 'done' : 'failed';
     renderListingCard(card);
