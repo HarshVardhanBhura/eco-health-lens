@@ -253,7 +253,11 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     !offHasUsableNutrition(offHit?.product)
       ? matchByName({ title: payload.title, brand: payload.brand })
       : null;
-  /** Matched by brand + name: no barcode vouches for it, so the pack's own label read wins. */
+  /**
+   * Matched by brand + name: no barcode vouches for it, so it must not stop the
+   * pack's own label being read — it is only the fallback (below) when that
+   * read is not confident or there are no pack images.
+   */
   const nameHit = nameMatch
     ? {
         product: offProductFromEntry(nameMatch.entry),
@@ -262,7 +266,6 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
         matchedBy: 'name',
       }
     : null;
-  if (nameHit && !imageData?.nutritionConfident && !readOwnLabel) offHit = nameHit;
 
   let offProduct = offHit?.product || null;
   const offSufficient = offHasUsableNutrition(offProduct);

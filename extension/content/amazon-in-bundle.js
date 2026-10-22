@@ -2549,9 +2549,12 @@ function isGoodEnoughResult(result) {
   if (result.health?.insufficientData) return false;
   if (result.enrichment?.nutritionSource === 'label_ocr') return true;
   // Sparse OFF matches must still run pack-image OCR — do not treat offMatched alone as done.
+  // Neither is a match by name: no barcode vouches for it, so the pack's own
+  // label is read too (the server keeps the match when the read falls short).
   if (
     (result.enrichment?.nutritionSource === 'open_food_facts' || result.enrichment?.offMatched) &&
-    result.enrichment?.nutritionComplete
+    result.enrichment?.nutritionComplete &&
+    result.enrichment?.offMatchedBy !== 'name'
   ) {
     return true;
   }

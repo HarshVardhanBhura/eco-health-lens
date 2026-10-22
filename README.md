@@ -256,7 +256,9 @@ content-addressed), so no client can change what another product shows.
 The pack-label read (barcode → Open Food Facts, then OCR) runs as a background job
 (`POST /v1/jobs`, polled) with a much larger time budget than one HTTP request allows, so a slow
 server finishes reading instead of reporting "insufficient data". The badge upgrades when it
-finishes.
+finishes. A product matched to Open Food Facts only by brand + name still gets this read — no
+barcode vouches for the match, so the pack's own label wins when it can be read, and the match is
+kept when it can't.
 
 ## Manual test matrix (Amazon India)
 
