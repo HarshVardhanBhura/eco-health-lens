@@ -32,7 +32,8 @@ const INGREDIENT_STOP_MARKERS = [
  */
 export function sanitizeIngredientsText(text) {
   if (!text) return '';
-  let t = text.replace(/\s+/g, ' ').trim();
+  // Sellers paste HTML that Amazon shows as text ("<p>potato, …</p>").
+  let t = text.replace(/<\/?[a-z][^>]*>/gi, ' ').replace(/\s+/g, ' ').trim();
   for (const re of INGREDIENT_STOP_MARKERS) {
     const m = t.search(re);
     if (m > 15) t = t.slice(0, m).trim();
@@ -40,12 +41,15 @@ export function sanitizeIngredientsText(text) {
   return t;
 }
 
+/** Longer parts are boilerplate, unless they are a compound ingredient (see expandCompound). */
+const MAX_INGREDIENT_LENGTH = 120;
+
 /**
  * @param {string} part
  */
 function isPlausibleIngredientPart(part) {
   const t = part.trim();
-  if (t.length < 2 || t.length > 120) return false;
+  if (t.length < 2 || t.length > MAX_INGREDIENT_LENGTH) return false;
   const lower = t.toLowerCase();
   if (/^(warnings?|and directions|legal disclaimer|actual product)/i.test(lower)) return false;
   if (/recommended that you do not rely|always read labels/i.test(lower)) return false;
@@ -59,13 +63,23 @@ function isPlausibleIngredientPart(part) {
  */
 export function splitIngredients(text) {
   if (!text) return [];
-  const cleaned = sanitizeIngredientsText(text);
+  return splitTopLevel(sanitizeIngredientsText(text))
+    .flatMap(expandCompound)
+    .map((s) => normalizeIngredientToken(s))
+    .filter((s) => s.length > 1 && isPlausibleIngredientPart(s));
+}
+
+/**
+ * Split at separators outside brackets.
+ * @param {string} text
+ */
+function splitTopLevel(text) {
   /** @type {string[]} */
   const parts = [];
   let current = '';
   let depth = 0;
 
-  for (const ch of cleaned) {
+  for (const ch of text) {
     if (ch === '(' || ch === '[') depth++;
     else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
 
@@ -77,10 +91,34 @@ export function splitIngredients(text) {
     current += ch;
   }
   if (current.trim()) parts.push(current.trim());
+  return parts;
+}
 
-  return parts
-    .map((s) => normalizeIngredientToken(s))
-    .filter((s) => s.length > 1 && isPlausibleIngredientPart(s));
+/**
+ * A compound ingredient too long to keep whole — "Seasoning (spices, …,
+ * edible vegetable oil (sunflower oil, palm oil), flavour enhancers (627,
+ * 631))" — is read as its name and its own ingredients rather than dropped.
+ * @param {string} part
+ * @returns {string[]}
+ */
+function expandCompound(part) {
+  const open = part.search(/[([]/);
+  if (part.length <= MAX_INGREDIENT_LENGTH || open === -1) return [part];
+  let depth = 0;
+  let close = part.length;
+  for (let i = open; i < part.length; i++) {
+    if (part[i] === '(' || part[i] === '[') depth++;
+    else if ((part[i] === ')' || part[i] === ']') && --depth === 0) {
+      close = i;
+      break;
+    }
+  }
+  const rest = part.slice(close + 1).trim();
+  return [
+    part.slice(0, open).trim(),
+    ...splitTopLevel(part.slice(open + 1, close)).flatMap(expandCompound),
+    ...(rest ? expandCompound(rest) : []),
+  ].filter(Boolean);
 }
 
 /**

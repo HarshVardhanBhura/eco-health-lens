@@ -19,7 +19,7 @@ import {
   parseBestNutritionBlock,
   parseNutritionTable,
 } from '../scoring/nutritionParse.js';
-import { scoreAdditives } from '../scoring/ingredients.js';
+import { scoreAdditives, splitIngredients } from '../scoring/ingredients.js';
 import { buildMultiVariantAnalysis } from '../scoring/variants.js';
 import {
   OcrTimeoutError,
@@ -39,6 +39,7 @@ import { readGalleryLabel, sharedLabelKey, galleryImageIds } from '../services/s
 import { analyzeBatch, analyzeProduct, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
 import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
+import { scoreProcessing } from '../scoring/health.js';
 
 const LIVE = process.argv.includes('--live');
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -610,6 +611,19 @@ function runEstimateSanityTests() {
     'bare numbers without an additive class are ignored',
     scoreAdditives('Wheat flour (atta) 621 g, water, salt').flags.length === 0
   );
+
+  const laysSeasoning =
+    'Potato (83%), Edible Vegetable Oil, *Seasoning (Spices and condiments, Maltodextrin, Iodised Salt, Sugar, Flavour (Natural and Nature Identical Flavouring Substances), Edible Vegetable Oil (Sunflower Oil, Palm Oil), Flavour Enhancers (627, 631)).';
+  expect(
+    'an additive inside a long compound ingredient is flagged',
+    scoreAdditives(laysSeasoning).flags.some((f) => f.name === 'Palm Oil')
+  );
+  expect(
+    'HTML pasted into an ingredient list is ignored',
+    splitIngredients('<p>Potato, salt</p> <p>*as flavouring agent</p>').every((p) => !p.includes('<'))
+  );
+  expect('NOVA 4 from the ingredient list when Open Food Facts gives none', scoreProcessing({ ingredientsText: laysSeasoning }).nova === 4);
+  expect('staples are not ultra-processed', scoreProcessing({ ingredientsText: 'Iodised salt, anticaking agent (INS 551)' }).nova == null);
 }
 
 /** Snacks named after their produce ("Aloo Bhujia") must not score as fresh vegetables. */

@@ -116,6 +116,15 @@ export function scoreMacros(nutrition) {
 }
 
 /**
+ * NOVA's markers of an ultra-processed food (group 4), as Open Food Facts
+ * applies them: additives that only change taste or texture, and industrial
+ * ingredients. Not anticaking agents, acidity regulators or raising agents —
+ * iodised salt and baking soda carry those too.
+ */
+const NOVA4_MARKERS =
+  /\b(?:flavou?r enhancers?|flavou?rs?|flavou?ring|colou?rs?|emulsif(?:iers?|ying)|stabili[sz](?:ers?|ing)|thickeners?|gelling agents?|glazing agents?|foaming agents?|bulking agents?|sweeteners?|maltodextrin|dextrose|invert sugar|glucose syrup|liquid glucose|corn syrup|high fructose|hydroly[sz]ed|protein isolate|hydrogenated|interesterified|modified (?:\w+ )?starch)\b/;
+
+/**
  * @param {object} merged
  */
 export function scoreProcessing(merged) {
@@ -127,6 +136,9 @@ export function scoreProcessing(merged) {
 
   const text = (merged.ingredientsText || '').toLowerCase();
   if (!text) return { score: 50, present: false };
+  // No NOVA group from Open Food Facts: the same pack must not score as less
+  // processed just because its entry lacks one.
+  if (NOVA4_MARKERS.test(text)) return { score: 25, nova: 4, present: true };
   let score = 70;
   if (/refined|hydrogenated|instant|artificial|emulsifier/.test(text)) score -= 25;
   if (/whole grain|whole wheat|wholegrain|wholemeal/.test(text)) score += 10;

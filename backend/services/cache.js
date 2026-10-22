@@ -7,7 +7,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const CACHE_FILE = process.env.CACHE_FILE || join(__dirname, '..', 'data', 'cache.json');
 const TTL_SECONDS = 7 * 24 * 60 * 60;
 /** Bump when scoring/extraction logic changes to invalidate old cached results. */
-export const CACHE_SCHEMA_VERSION = 'v79';
+export const CACHE_SCHEMA_VERSION = 'v80';
 /** Rows kept at most; the oldest go first once this is exceeded. */
 const MAX_ENTRIES = 2000;
 
