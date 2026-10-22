@@ -624,6 +624,13 @@ function runProduceDetectionTests() {
     ['french fries', { title: 'McCain French Fries, 750g' }, false],
     ['tomato soup', { title: 'Knorr Classic Thick Tomato Soup, 53 g' }, false],
     ['coconut water', { title: 'Paper Boat Coconut Water, 200 ml' }, false],
+    [
+      'flavour named after produce, in a snack aisle',
+      { title: 'Bingo Mad Angles Tomato Madness, 40 g', category: 'Grocery & Gourmet Foods > Snacks & Sweets > Snack Foods > Chips > Potato' },
+      false,
+    ],
+    ['tomato in a vegetables aisle', { title: 'Fresh Tomato - Hybrid, 500 g', category: 'Grocery & Gourmet Foods > Fruits & Vegetables > Fresh Vegetables' }, true],
+    ['herbs in a produce aisle', { title: 'Fresh Coriander Leaves, 100 g', category: 'Fruits & Vegetables > Herbs & Seasonings' }, true],
   ];
   for (const [label, payload, expected] of cases) {
     const actual = detectProduce(payload).isProduce;
