@@ -269,7 +269,9 @@ function panelPayload(payload) {
 async function setTabAnalysis(tabId, data) {
   const key = `tabAnalysis:${tabId}`;
   await chrome.storage.session.set({
-    [key]: { ...data, payload: panelPayload(data.payload) },
+    // savedAt makes every save a change the panel hears about: a refresh that
+    // finds the same result must still end its "Refreshing…" state.
+    [key]: { ...data, payload: panelPayload(data.payload), savedAt: Date.now() },
     panelTabId: tabId,
   });
 }

@@ -36,7 +36,7 @@ import { cgroupCpuShare } from '../services/ocrTiming.js';
 import { detectProduce } from '../scoring/produce.js';
 import { matchByBarcode, matchByName, normalizeBarcode } from '../services/offIndex.js';
 import { readGalleryLabel, sharedLabelKey, galleryImageIds } from '../services/sharedLabels.js';
-import { analyzeBatch, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
+import { analyzeBatch, analyzeProduct, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
 import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
 
@@ -570,6 +570,8 @@ async function runSharedLabelTests() {
     same.result?.enrichment?.sharedLabel === true && same.result.enrichment.nutritionSource === 'label_ocr'
   );
   expect('a different gallery does not', other.result?.enrichment?.sharedLabel === false);
+  const refreshed = await analyzeProduct({ ...listing(ids), skipImageOcr: true, forceRefresh: true });
+  expect('a manual refresh reads the pack again instead', refreshed.enrichment?.sharedLabel === false);
 }
 
 /** Page-text-only estimates (listing pages) must stay physically plausible and comparable. */

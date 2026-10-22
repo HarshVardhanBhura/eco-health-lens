@@ -222,8 +222,9 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
   // sharedLabels.js — then the local Open Food Facts index by brand + name.
   // A selected gallery image asks for this pack's own label to be read.
   const readOwnLabel = payload.ocrSelectedOnly === true || payload.forceImageOcr === true;
+  // A manual refresh reads this pack again rather than reusing the stored read.
   const shared =
-    likelyFood && !produce.isProduce && !offHasUsableNutrition(offHit?.product)
+    likelyFood && !produce.isProduce && payload.forceRefresh !== true && !offHasUsableNutrition(offHit?.product)
       ? getSharedLabel(payload)
       : null;
   if (shared?.offCode) {
