@@ -18,12 +18,17 @@
     "node": "20.x || 24.x"
   },
   "dependencies": {
-    "sharp": "^0.34.5",
+    "sharp": "^0.35.5",
     "tesseract.js": "^5.1.1",
     "zxing-wasm": "^3.1.0"
   },
   "optionalDependencies": {
     "@gutenye/ocr-node": "^1.4.9",
     "fastify": "^5.2.1"
+  },
+  "overrides": {
+    "@gutenye/ocr-node": {
+      "sharp": "$sharp"
+    }
   }
 }
