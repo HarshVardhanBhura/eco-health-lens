@@ -30,6 +30,18 @@ export function isAllowedOrigin(origin, allowedIds = ALLOWED_EXTENSION_IDS) {
 }
 
 /**
+ * Who sent a request, for per-client rate limits. Behind a proxy (Render,
+ * Hugging Face) the socket is the proxy, so this is the first X-Forwarded-For
+ * entry: right for ordinary users, though a script can set it to anything,
+ * which is why limits that matter are also server-wide.
+ * @param {import('http').IncomingMessage} req
+ */
+export function clientAddress(req) {
+  const first = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return first || req.socket?.remoteAddress || 'unknown';
+}
+
+/**
  * CORS headers for a response to `origin` — none that grant access unless the
  * origin is an allowed extension.
  * @param {string | undefined} origin

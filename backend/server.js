@@ -1,5 +1,6 @@
 import { createServer } from 'http';
-import { MAX_BODY_BYTES, corsHeaders } from './httpPolicy.js';
+import { MAX_BODY_BYTES, clientAddress, corsHeaders } from './httpPolicy.js';
+import { FEEDBACK_MAX_BYTES, handleFeedbackRequest } from './services/feedback.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -94,6 +95,14 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && url.pathname === '/v1/feedback') {
+    const payload = await readJsonBody(req, res, FEEDBACK_MAX_BYTES);
+    if (!payload) return;
+    const out = await handleFeedbackRequest({ origin: req.headers.origin, payload, client: clientAddress(req) });
+    sendJson(res, out.status, out.body, out.headers);
+    return;
+  }
+
   const postRoutes = ['/v1/analyze', '/v1/analyze/batch', '/v1/jobs'];
   if (req.method === 'POST' && postRoutes.includes(url.pathname)) {
     const payload = await readJsonBody(req, res);
@@ -143,9 +152,10 @@ const server = createServer(async (req, res) => {
  * Read a JSON object body, or answer the request with the error and return null.
  * @param {import('http').IncomingMessage} req
  * @param {import('http').ServerResponse} res
+ * @param {number} [limit] max body size in bytes
  * @returns {Promise<object | null>}
  */
-async function readJsonBody(req, res) {
+async function readJsonBody(req, res, limit = MAX_BODY_BYTES) {
   // A web page can send a text/plain POST with no CORS preflight; requiring
   // JSON forces the preflight, which page origins fail.
   if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
@@ -154,7 +164,7 @@ async function readJsonBody(req, res) {
   }
   let payload;
   try {
-    payload = JSON.parse((await readBody(req, MAX_BODY_BYTES)) || '{}');
+    payload = JSON.parse((await readBody(req, limit)) || '{}');
   } catch (e) {
     if (e instanceof PayloadTooLargeError) {
       sendJson(res, 413, { error: 'Request body too large' }, { Connection: 'close' });

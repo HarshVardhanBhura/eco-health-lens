@@ -3,7 +3,8 @@
  */
 import Fastify from 'fastify';
 import { registerAnalyzeRoutes } from './routes/analyze.js';
-import { MAX_BODY_BYTES, corsHeaders } from './httpPolicy.js';
+import { MAX_BODY_BYTES, clientAddress, corsHeaders } from './httpPolicy.js';
+import { FEEDBACK_MAX_BYTES, handleFeedbackRequest } from './services/feedback.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 // Fastify's 1 MB default body limit would reject the extension's image uploads.
@@ -20,6 +21,15 @@ fastify.get('/v1/health', async () => ({
   service: 'ecohealth-backend',
   version: '1.0.0',
 }));
+
+fastify.post('/v1/feedback', { bodyLimit: FEEDBACK_MAX_BYTES }, async (request, reply) => {
+  const out = await handleFeedbackRequest({
+    origin: request.headers.origin,
+    payload: request.body,
+    client: clientAddress(request.raw),
+  });
+  return reply.code(out.status).headers(out.headers || {}).send(out.body);
+});
 
 await registerAnalyzeRoutes(fastify);
 await fastify.listen({ port: PORT, host: '0.0.0.0' });

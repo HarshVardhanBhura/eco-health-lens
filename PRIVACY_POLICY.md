@@ -1,6 +1,6 @@
 # Privacy Policy — EcoHealth Lens
 
-**Last updated:** October 21, 2026
+**Last updated:** October 23, 2026
 
 EcoHealth Lens ("the Extension") is a browser extension that displays informational
 health and environmental ("eco") scores for products on Amazon India — on product
@@ -30,6 +30,13 @@ reads the same public product information described above (it does not download
 the product's images for this). It does not open tabs, click anything, or read
 anything about your account such as orders, addresses, or your cart.
 
+**Feedback.** If you choose to send feedback from the side panel, the Extension
+sends what you write and the topic you pick to our backend, together with the
+Extension's version and — unless you untick that option — the product shown (its
+Amazon product ID, title and the scores the Extension showed). Our backend files it
+as an issue in the developer's private GitHub repository. Nothing is sent until you
+press Send.
+
 ## Data we process
 
 - **Website content (Amazon product data):** product title, brand, category,
@@ -37,6 +44,10 @@ anything about your account such as orders, addresses, or your cart.
   and identifiers, and — on product pages — product images, for the products on
   Amazon pages you view. This is sent to our backend solely to generate the
   product analysis.
+- **Feedback you choose to send:** your message, its topic, the Extension's version,
+  and optionally the product and scores shown, as described above. It is used only
+  to fix problems and improve the Extension. Please don't include personal details
+  in it.
 
 We do **not** collect or process:
 
@@ -67,8 +78,9 @@ We do **not** sell or transfer your data to third parties. To generate scores,
 product barcodes may be sent to public data sources such as the Open Food Facts
 API. Our backend also keeps a local copy of Open Food Facts' public product data
 (© Open Food Facts contributors, Open Database License), which the Extension credits
-wherever that data is shown. We do not use your data for advertising,
-creditworthiness, or lending purposes.
+wherever that data is shown. Feedback you send is stored as an issue on GitHub
+(GitHub, Inc.), which hosts the developer's private repository. We do not use your
+data for advertising, creditworthiness, or lending purposes.
 
 ## Data storage and retention
 
@@ -81,12 +93,18 @@ creditworthiness, or lending purposes.
   user. We do not maintain user accounts and do not store information that
   identifies you personally. Like most web services, our hosting provider may
   record basic request details (such as IP address) in its operational logs.
+  To limit abuse, the backend briefly keeps the network address a feedback
+  message came from, in memory only, for up to an hour, and a fingerprint of the
+  message for a day so the same message isn't filed twice.
+- **On GitHub:** feedback you send is kept as an issue until the developer deletes
+  it.
 
 ## Where the Extension runs
 
 The Extension runs only on Amazon India pages (`amazon.in`). It communicates only
 with Amazon (pages and product images) and our own backend service; our backend
-communicates with Amazon's image servers and Open Food Facts.
+communicates with Amazon's image servers and Open Food Facts, and with GitHub for
+feedback you send.
 
 ## Disclaimer
 

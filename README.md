@@ -70,6 +70,24 @@ If the key is absent, the bundled table is still used; only uncommon items fall 
 "limited data". Produce results carry a separate portion / daily-limit note (driven by
 natural sugar) rather than penalising the score.
 
+#### User feedback → GitHub issues (optional `FEEDBACK_GITHUB_TOKEN`)
+
+The side panel's **Send feedback** form posts to `POST /v1/feedback`, and the backend files each
+message as an issue labelled `user-feedback` (`backend/services/feedback.js`). Users need no
+GitHub account, and the token never leaves the server. Each issue has the topic, the message, the
+extension version and the server's label OCR engine. Unless the user unticks it, the product shown
+is attached too: its title and link, built from the ASIN, and the scores shown.
+
+1. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with
+   access to this repository only, and the permission **Issues: Read and write**.
+2. On the server, set `FEEDBACK_GITHUB_TOKEN` to the token (a secret on Hugging Face) and
+   `FEEDBACK_GITHUB_REPO` to `owner/name`.
+
+Without them, the route answers `503` and the form says feedback isn't switched on. Anyone can call
+the route, so messages are limited to 2,000 characters, to 5 an hour per sender and 30 an hour /
+150 a day in all, with repeats within a day filed once. The text is escaped, so a message cannot
+@-mention people, or render as links, images or HTML.
+
 #### Request limits and API access (optional env vars)
 
 | Variable | Default | Purpose |
@@ -84,6 +102,7 @@ natural sugar) rather than penalising the score.
 | `OCR_JOB_QUEUE` | `4` | Deep-analysis jobs allowed to wait for an OCR slot (each holds its pack images); beyond that `POST /v1/jobs` returns `503`. |
 | `MAX_BODY_BYTES` | `33554432` (32 MB) | Largest accepted request body; larger ones get `413`. |
 | `OFF_INDEX_FILE` | `data/off-india.json.gz` | Local Open Food Facts index used for barcode and brand + name matching. |
+| `FEEDBACK_GITHUB_TOKEN` / `FEEDBACK_GITHUB_REPO` | unset (feedback off) | Token with Issues: Read and write, and the `owner/name` repository that side-panel feedback is filed in. See [User feedback](#user-feedback--github-issues-optional-feedback_github_token). |
 
 The backend cache is keyed on the full request content (page data and images; the page URL is
 ignored), so a stored result is only reused for an identical request — never served to a
@@ -380,6 +399,7 @@ kept when it can't.
 | POST | `/v1/analyze/batch` | `{ items: [payload, …] }` (1–24) → `{ results: [{ asin, result \| error }] }` in input order. Page data only — no pack-image OCR — so a listing page's cards score in seconds. With `matchOnly: true` (search cards: title and brand only), only items the local Open Food Facts index matches are scored; the rest come back `{ asin, unmatched: true }`. |
 | POST | `/v1/jobs` | Product payload → `202 { jobId, status }`. Runs the deep analysis (pack-image OCR, full budget) in the background; identical payloads share one job. |
 | GET | `/v1/jobs/:id` | `{ jobId, status: queued \| running \| done \| error, result?, error? }`. Finished jobs are kept 15 minutes. |
+| POST | `/v1/feedback` | `{ kind, message, product?, extensionVersion }` from the extension only → `201 { ok, reference }`, filed as a GitHub issue. `503` when not set up, `429` past the rate limits. |
 
 ## Scoring (v2)
 
