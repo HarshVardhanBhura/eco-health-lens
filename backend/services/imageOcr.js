@@ -25,6 +25,7 @@ import {
 import { looksLightOnDark } from './labelPreprocess.js';
 import { createMemoizedOcrWorker } from './ocrMemo.js';
 import { OCR_TIME_SCALE } from './ocrTiming.js';
+import { recognizeWithPaddle } from './paddleOcr.js';
 
 const NUTRITION_ALT_RE =
   /nutrition|ingredient|label|facts|back\s*of|pack|barcode|composition|allergen|per\s*100/i;
@@ -603,6 +604,8 @@ export async function extractFromProductImages(images, options = {}) {
       perImageBlocks: [],
       perImageNutrition: [],
       barcodesFound: new Set(),
+      /** Engines whose text was read ('paddle' / 'tesseract'). */
+      engines: new Set(),
     };
     let ocrAttempts = 0;
     let ocrSuccess = 0;
@@ -633,7 +636,7 @@ export async function extractFromProductImages(images, options = {}) {
     const GATE_PASS_MS = 4_000 * timeScale;
     // White marketing nutrition panels need contrast + multi-region OCR (~25–35s).
     const PER_IMAGE_OCR_MS_LABEL = 35_000 * timeScale;
-    const ocrWithEscalation = async (buffer, url, labelImage, deadline, imageRole, opts = {}) => {
+    const tesseractWithEscalation = async (buffer, url, labelImage, deadline, imageRole, opts = {}) => {
       // Start with ONE cheap flat pass — it both reads clean infographic slides
       // outright and tells us (via keywords) whether escalation is worthwhile.
       const gateDeadline = Math.min(deadline, Date.now() + GATE_PASS_MS);
@@ -704,6 +707,58 @@ export async function extractFromProductImages(images, options = {}) {
             supplementalRowEvidence: consensusNutrition ? 3 : 0,
           };
     };
+    // PaddleOCR reads the whole photo in one pass, far more accurately than the
+    // Tesseract probes and passes above. Those stay as the fallback: where
+    // PaddleOCR is off or missing, and for a photo whose PaddleOCR text looks
+    // like a nutrition table that is not yet a complete one.
+    const ocrWithEscalation = async (buffer, url, labelImage, deadline, imageRole, opts = {}) => {
+      let paddleText = null;
+      try {
+        paddleText = await recognizeWithPaddle(buffer, deadline);
+      } catch (e) {
+        if (e instanceof OcrTimeoutError) throw e;
+        console.warn('[EcoHealth] PaddleOCR pass failed:', e.message || e);
+      }
+      if (paddleText == null) {
+        const read = await tesseractWithEscalation(buffer, url, labelImage, deadline, imageRole, opts);
+        return { ...read, engine: 'tesseract' };
+      }
+      const paddle = scoreLabelOcrText(paddleText);
+      const complete =
+        paddle.confident &&
+        paddle.nutrition?.fat_g != null &&
+        nutritionFieldCount(paddle.nutrition) >= 5;
+      if (complete) {
+        console.info(
+          '[EcoHealth] PaddleOCR read the table:',
+          url.slice(-40),
+          `fields=${nutritionFieldCount(paddle.nutrition)}`,
+          `energy=${paddle.nutrition.energy_kcal}`
+        );
+        return { text: paddleText, compositionText: paddleText, nutritionImage: true, engine: 'paddle' };
+      }
+      const labelRole = imageRole === 'nutrition_table' || imageRole === 'back_of_pack';
+      // No sign of a table anywhere in the photo: nothing for Tesseract to find.
+      if ((!NUTRITION_TEXT_HINT.test(paddleText) && !labelRole) || overOcrBudget(deadline)) {
+        return { text: paddleText, compositionText: paddleText, nutritionImage: labelImage, engine: 'paddle' };
+      }
+      const fallback = await tesseractWithEscalation(
+        buffer,
+        url,
+        labelImage,
+        deadline,
+        imageRole,
+        opts
+      ).catch((e) => {
+        if (e instanceof OcrTimeoutError) return null;
+        throw e;
+      });
+      const compositionText = [paddleText, fallback?.compositionText].filter(Boolean).join('\n');
+      if (!fallback?.text?.trim() || scoreLabelOcrText(fallback.text).score < paddle.score) {
+        return { text: paddleText, compositionText, nutritionImage: labelImage || labelRole, engine: 'paddle' };
+      }
+      return { ...fallback, compositionText, engine: 'tesseract' };
+    };
     const bufferedUrls = new Set(
       imageBuffers.map((b) => b.url).filter(Boolean)
     );
@@ -753,6 +808,7 @@ export async function extractFromProductImages(images, options = {}) {
       let supplementalNutrition = null;
       let supplementalRowEvidence = 0;
       let nutritionImage = labelImage;
+      let engine = 'tesseract';
       const perImageMs =
         bufImg.imageRole === 'nutrition_table' || bufImg.imageRole === 'back_of_pack'
           ? PER_IMAGE_OCR_MS_LABEL
@@ -772,6 +828,7 @@ export async function extractFromProductImages(images, options = {}) {
         supplementalNutrition = r.supplementalNutrition || null;
         supplementalRowEvidence = r.supplementalRowEvidence || 0;
         nutritionImage = r.nutritionImage;
+        engine = r.engine || engine;
       } catch (e) {
         if (e instanceof OcrTimeoutError) {
           // Global budget gone → stop. Otherwise it was just this image's slice —
@@ -788,6 +845,7 @@ export async function extractFromProductImages(images, options = {}) {
       if (!rawText?.trim()) continue;
 
       ocrSuccess += 1;
+      state.engines.add(engine);
       applyOcrText(
         state,
         normalizeOcrText(rawText),
@@ -852,6 +910,7 @@ export async function extractFromProductImages(images, options = {}) {
       let supplementalNutrition = null;
       let supplementalRowEvidence = 0;
       let nutritionImage = labelImage;
+      let engine = 'tesseract';
       const imgDeadline = Math.min(deadline, Date.now() + PER_IMAGE_OCR_MS);
       try {
         const r = await ocrWithEscalation(buffer, img.url, labelImage, imgDeadline);
@@ -860,6 +919,7 @@ export async function extractFromProductImages(images, options = {}) {
         supplementalNutrition = r.supplementalNutrition || null;
         supplementalRowEvidence = r.supplementalRowEvidence || 0;
         nutritionImage = r.nutritionImage;
+        engine = r.engine || engine;
       } catch (e) {
         if (e instanceof OcrTimeoutError) {
           if (overOcrBudget(deadline)) {
@@ -874,6 +934,7 @@ export async function extractFromProductImages(images, options = {}) {
       if (!rawText?.trim()) continue;
 
       ocrSuccess += 1;
+      state.engines.add(engine);
       applyOcrText(state, normalizeOcrText(rawText), amazonImageIdFromUrl(img.url), {
         nutritionImage,
         supplementalNutrition,
@@ -1000,6 +1061,9 @@ export async function extractFromProductImages(images, options = {}) {
       bestNutritionImageId: state.bestNutritionImageId,
       ocrParsedFields: nutritionFieldCount(bestNutrition),
       nutritionConfident: isConfidentLabelNutrition(bestNutrition, combinedText),
+      // A read made only by PaddleOCR may outrank an Open Food Facts record
+      // (merge.js); one Tesseract helped with may not.
+      nutritionEngine: state.engines.size === 1 ? [...state.engines][0] : state.engines.size ? 'mixed' : null,
     };
   } catch (e) {
     console.warn('[EcoHealth] OCR pipeline failed:', e.message || e);

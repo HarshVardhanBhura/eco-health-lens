@@ -1,9 +1,19 @@
 /**
  * EcoHealth Lens letter grades (A–E) — internal 0–100 bands, not official Nutri-Score / Eco-Score.
+ * The bands match the backend: health in scoring/health.js, eco in scoring/eco.js.
  */
 
 /** @type {Record<string, { min: number, max: number, label: string }>} */
-export const GRADE_BANDS = {
+const HEALTH_BANDS = {
+  A: { min: 85, max: 100, label: 'Excellent on our scale' },
+  B: { min: 70, max: 84, label: 'Good on our scale' },
+  C: { min: 55, max: 69, label: 'Average / mixed' },
+  D: { min: 40, max: 54, label: 'Below average' },
+  E: { min: 0, max: 39, label: 'Poor on our scale' },
+};
+
+/** @type {Record<string, { min: number, max: number, label: string }>} */
+const ECO_BANDS = {
   A: { min: 80, max: 100, label: 'Excellent on our scale' },
   B: { min: 65, max: 79, label: 'Good on our scale' },
   C: { min: 50, max: 64, label: 'Average / mixed' },
@@ -16,8 +26,8 @@ const HEALTH_GUIDE = {
   A: {
     summary: 'Generally strong nutrition and ingredient profile for everyday eating.',
     often: [
-      'Minimally processed staples (plain grains, legumes, simple dairy)',
-      'Low added sugar and salt per 100g',
+      'Minimally processed staples (plain grains, pulses, oats, nuts and seeds)',
+      'Nutri-Score A: low sugar, salt and saturated fat for its type',
       'Short ingredient lists without flagged additives',
     ],
   },
@@ -25,32 +35,32 @@ const HEALTH_GUIDE = {
     summary: 'Solid overall profile with only minor concerns.',
     often: [
       'Everyday packaged foods with moderate processing',
-      'Balanced macros with no major red flags',
+      'Nutri-Score A or B',
       'Few or no concerning additives',
     ],
   },
   C: {
-    summary: 'Typical treat or packaged food — fine occasionally, not a daily default.',
+    summary: 'Fine occasionally, not a daily default.',
     often: [
-      'Chocolate, biscuits, sweetened snacks',
-      'Moderate-to-high sugar or fat per 100g',
+      'Moderate sugar, salt or saturated fat per 100g (Nutri-Score C)',
+      'Breakfast cereals, sauces, paneer and cheese',
       'Some processing or emulsifiers in ingredients',
     ],
   },
   D: {
     summary: 'Several nutritional or ingredient concerns worth limiting.',
     often: [
-      'High sugar or salt packaged foods',
+      'High sugar, salt or saturated fat per 100g (Nutri-Score D)',
+      'Baked chips, instant cereals, sweetened dairy',
       'More processed recipes with additives',
-      'Low fibre / high energy density snacks',
     ],
   },
   E: {
-    summary: 'Weak profile across macros, processing, or additives.',
+    summary: 'Weak nutrition profile, often with heavy processing.',
     often: [
-      'Ultra-processed snacks and sweets',
-      'Many flagged additives or sweeteners',
-      'Very high sugar, salt, or saturated fat per 100g',
+      'Very high sugar, salt or saturated fat per 100g (Nutri-Score E)',
+      'Fried snacks and namkeen, biscuits, chocolate, sugary drinks',
+      'Ultra-processed recipes with flagged additives or sweeteners',
     ],
   },
 };
@@ -105,10 +115,11 @@ export function normalizeGrade(grade) {
 
 /**
  * @param {string} grade
+ * @param {'health' | 'eco'} [type]
  */
-export function getBandLabel(grade) {
+export function getBandLabel(grade, type = 'health') {
   const g = normalizeGrade(grade);
-  const band = GRADE_BANDS[g];
+  const band = (type === 'eco' ? ECO_BANDS : HEALTH_BANDS)[g];
   if (!band) return '';
   return `Score ${band.min}–${band.max}`;
 }
@@ -119,7 +130,7 @@ export function getBandLabel(grade) {
  */
 export function getGradeGuide(type, grade) {
   const g = normalizeGrade(grade);
-  const band = GRADE_BANDS[g];
+  const band = (type === 'eco' ? ECO_BANDS : HEALTH_BANDS)[g];
   const guide = type === 'eco' ? ECO_GUIDE[g] : HEALTH_GUIDE[g];
   if (!band || !guide) return null;
   return {
@@ -128,6 +139,8 @@ export function getGradeGuide(type, grade) {
     summary: guide.summary,
     often: guide.often,
     disclaimer:
-      'EcoHealth Lens grade — not Nutri-Score, EU Eco-Score, or any certification.',
+      type === 'eco'
+        ? 'EcoHealth Lens grade — not EU Eco-Score or any certification.'
+        : 'EcoHealth Lens grade — 60% our own Nutri-Score from the pack’s nutrition, 25% processing, 15% additives. Not an official Nutri-Score or certification.',
   };
 }

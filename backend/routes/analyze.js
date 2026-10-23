@@ -15,6 +15,7 @@ import { buildEcoScore } from '../scoring/eco.js';
 import { cacheKey, getCached, setCached } from '../services/cache.js';
 import { OcrBusyError, ocrLimiter } from '../services/ocrLimiter.js';
 import { OCR_TIME_SCALE } from '../services/ocrTiming.js';
+import { paddleOcrWanted } from '../services/paddleOcr.js';
 import { hasRichIngredientList } from '../scoring/ingredientInference.js';
 import { buildMultiVariantAnalysis } from '../scoring/variants.js';
 import {
@@ -222,20 +223,29 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
   // sharedLabels.js — then the local Open Food Facts index by brand + name.
   // A selected gallery image asks for this pack's own label to be read.
   const readOwnLabel = payload.ocrSelectedOnly === true || payload.forceImageOcr === true;
+  // Where PaddleOCR reads labels, the pack's own label outranks a barcode's
+  // Open Food Facts record (merge.js), so it is read even when there is one.
+  const labelOutranksOff = paddleOcrWanted();
   // A manual refresh reads this pack again rather than reusing the stored read.
   const shared =
-    likelyFood && !produce.isProduce && payload.forceRefresh !== true && !offHasUsableNutrition(offHit?.product)
+    likelyFood &&
+    !produce.isProduce &&
+    payload.forceRefresh !== true &&
+    (labelOutranksOff || !offHasUsableNutrition(offHit?.product))
       ? getSharedLabel(payload)
       : null;
   if (shared?.offCode) {
     const sharedOff = await fetchFirstByBarcodes([shared.offCode]);
     if (sharedOff) offHit = { ...sharedOff, matchedBy: 'pack_barcode' };
-  } else if (shared?.nutrition && !readOwnLabel) {
+  }
+  if (shared?.nutrition && !readOwnLabel) {
     imageData = {
       ...(imageData || {}),
       sources: ['product_image_ocr'],
       nutrition: shared.nutrition,
       nutritionConfident: true,
+      // Reads stored before engines were recorded came from Tesseract.
+      nutritionEngine: shared.engine || 'tesseract',
       ingredientsText: shared.ingredientsText || '',
       text: '',
       ocrAttempted: true,
@@ -273,7 +283,7 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
   const runImageOcr =
     !skipHeavyOcr &&
     !richPageData &&
-    !offSufficient &&
+    (!offSufficient || labelOutranksOff) &&
     !imageData?.sharedLabel &&
     !(produce.isProduce && !offHit) &&
     (likelyFood ||
@@ -471,8 +481,17 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     result.health?.insufficientData &&
     !result.variants?.length
   ) {
-    result.message =
-      "This barcode's Open Food Facts record is incomplete, so a comparable health rating cannot be calculated. Select a pack photo with the nutrition table if available.";
+    result.message = `${
+      merged.offMatchedBy === 'name' ? "This product's" : "This barcode's"
+    } Open Food Facts record is incomplete, so a comparable health rating cannot be calculated. Select a pack photo with the nutrition table if available.`;
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
+    merged.labelOverOff &&
+    !result.variants?.length
+  ) {
+    result.message = `Nutrition read from the pack label; Open Food Facts${
+      offHit?.barcode ? ` (barcode ${offHit.barcode})` : ''
+    } filled in what the label doesn't print.`;
   } else if (
     (productType === 'food' || productType === 'ambiguous') &&
     sources.includes('open_food_facts') &&
@@ -548,7 +567,9 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     const tips = [];
     if (merged.offNutritionSparse || (offProduct && !hasCoreNutritionForScore(merged.nutrition))) {
       tips.push(
-        "This barcode is in Open Food Facts, but key nutrients (sugar, salt, protein/carbs) are missing — pack-label photos are needed for a comparable score."
+        `${
+          merged.offMatchedBy === 'name' ? 'This product' : 'This barcode'
+        } is in Open Food Facts, but key nutrients (sugar, salt, protein/carbs) are missing — pack-label photos are needed for a comparable score.`
       );
     } else if (!offProduct && barcodesToTry.length) {
       tips.push(
@@ -610,6 +631,8 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
       ? merged.produceNutritionSource || 'produce_db'
       : merged.isWholeFoodReference
         ? merged.wholeFoodNutritionSource || 'whole_food_db'
+      : merged.labelOverOff
+        ? 'label_ocr'
       : sources.includes('open_food_facts')
       ? 'open_food_facts'
       : labelNutritionConfident

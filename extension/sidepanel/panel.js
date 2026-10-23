@@ -108,7 +108,7 @@ function openGradePopover(anchor, type, grade, productRationale, onSeeWhy) {
   const pop = $('grade-popover');
   const title = type === 'eco' ? `Eco grade ${guide.grade}` : `Health grade ${guide.grade}`;
   $('grade-popover-title').textContent = title;
-  $('grade-popover-band').textContent = `${getBandLabel(guide.grade)} · ${guide.band.label}`;
+  $('grade-popover-band').textContent = `${getBandLabel(guide.grade, type)} · ${guide.band.label}`;
   $('grade-popover-summary').textContent = guide.summary;
 
   const oftenEl = $('grade-popover-often');
@@ -200,12 +200,12 @@ function renderHealthBreakdown(health) {
   const sub = $('health-components');
   if (!macroEl || !sub) return;
 
+  // Every nutrient the score read: coloured where the Nutri-Score counts it,
+  // grey where it does not (carbs, total fat).
   const macros = health.components?.macros?.items || [];
   macroEl.innerHTML = '';
-  const highlightItems = macros.filter((m) => m.status === 'bad' || m.status === 'warn' || m.status === 'good');
-  const toShow = highlightItems.length ? highlightItems : macros.slice(0, 4);
 
-  for (const m of toShow) {
+  for (const m of macros) {
     const pct = Math.min(100, m.refPercent ?? 0);
     const row = document.createElement('div');
     row.className = 'macro-row';
@@ -225,11 +225,11 @@ function renderHealthBreakdown(health) {
 
   sub.innerHTML = '';
   const comp = health.components || {};
+  // Nutrition 60%, processing 25%, additives 15% of the total.
   const rows = [
-    ['Macros', comp.macros?.score],
-    ['Additives', comp.additives?.score],
+    [comp.nutriscore?.grade ? `Nutrition · Nutri-Score ${comp.nutriscore.grade}` : 'Nutrition', comp.macros?.score],
     ['Processing', comp.processing?.score],
-    ['Nutri-Score', comp.nutriscore?.score],
+    ['Additives', comp.additives?.score],
   ];
   for (const [label, score] of rows) {
     if (score == null) continue;
@@ -552,7 +552,9 @@ function render(result) {
       if (insufficient && hintEl) {
         hintEl.classList.remove('hidden');
         hintEl.textContent = result.enrichment?.offNutritionSparse
-          ? 'Open Food Facts matched this barcode, but the record is incomplete — not enough nutrients for a comparable score.'
+          ? `Open Food Facts matched this ${
+              result.enrichment?.offMatchedBy === 'name' ? 'product by name' : 'barcode'
+            }, but the record is incomplete — not enough nutrients for a comparable score.`
           : 'Not enough nutrition or ingredient data for a reliable score on this listing.';
       } else if (isProduce && portionText && hintEl) {
         hintEl.classList.remove('hidden');

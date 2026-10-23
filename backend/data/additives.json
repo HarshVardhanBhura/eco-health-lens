@@ -19,6 +19,48 @@
       "reason": "Artificial colour (Allura Red / INS 129)"
     },
     {
+      "id": "ins_104",
+      "aliases": ["ins 104", "e104", "quinoline yellow"],
+      "severity": "high",
+      "reason": "Artificial colour (Quinoline Yellow / INS 104)"
+    },
+    {
+      "id": "ins_122",
+      "aliases": ["ins 122", "e122", "carmoisine", "azorubine"],
+      "severity": "high",
+      "reason": "Artificial colour (Carmoisine / INS 122)"
+    },
+    {
+      "id": "ins_124",
+      "aliases": ["ins 124", "e124", "ponceau 4r", "ponceau"],
+      "severity": "high",
+      "reason": "Artificial colour (Ponceau 4R / INS 124)"
+    },
+    {
+      "id": "ins_127",
+      "aliases": ["ins 127", "e127", "erythrosine"],
+      "severity": "medium",
+      "reason": "Artificial colour (Erythrosine / INS 127)"
+    },
+    {
+      "id": "ins_132",
+      "aliases": ["ins 132", "e132", "indigo carmine", "indigotine"],
+      "severity": "medium",
+      "reason": "Artificial colour (Indigo Carmine / INS 132)"
+    },
+    {
+      "id": "ins_133",
+      "aliases": ["ins 133", "e133", "brilliant blue"],
+      "severity": "medium",
+      "reason": "Artificial colour (Brilliant Blue / INS 133)"
+    },
+    {
+      "id": "ins_143",
+      "aliases": ["ins 143", "e143", "fast green"],
+      "severity": "medium",
+      "reason": "Artificial colour (Fast Green / INS 143)"
+    },
+    {
       "id": "hfcs",
       "aliases": ["high fructose corn syrup", "hfcs", "glucose-fructose syrup", "fructose-glucose syrup"],
       "severity": "high",
@@ -32,15 +74,21 @@
     },
     {
       "id": "sodium_nitrite",
-      "aliases": ["sodium nitrite", "e250", "ins 250", "potassium nitrite"],
+      "aliases": [
+        "sodium nitrite", "e250", "ins 250", "potassium nitrite", "e249", "ins 249",
+        "sodium nitrate", "e251", "ins 251", "potassium nitrate", "e252", "ins 252"
+      ],
       "severity": "high",
-      "reason": "Processed meat preservative (nitrite)"
+      "reason": "Processed meat preservative (nitrite / nitrate)"
     },
     {
       "id": "ins_211",
-      "aliases": ["sodium benzoate", "ins 211", "e211", "benzoic acid"],
+      "aliases": [
+        "sodium benzoate", "ins 211", "e211", "benzoic acid", "ins 210", "e210",
+        "potassium benzoate", "ins 212", "e212", "calcium benzoate", "ins 213", "e213"
+      ],
       "severity": "medium",
-      "reason": "Preservative — may form benzene with vitamin C"
+      "reason": "Benzoate preservative — may form benzene with vitamin C"
     },
     {
       "id": "ins_320",
@@ -62,8 +110,20 @@
     },
     {
       "id": "acesulfame",
-      "aliases": ["acesulfame k", "acesulfame potassium", "e950"],
-      "severity": "low",
+      "aliases": ["acesulfame k", "acesulfame potassium", "e950", "ins 950"],
+      "severity": "medium",
+      "reason": "Artificial sweetener"
+    },
+    {
+      "id": "sucralose",
+      "aliases": ["sucralose", "e955", "ins 955"],
+      "severity": "medium",
+      "reason": "Artificial sweetener"
+    },
+    {
+      "id": "saccharin",
+      "aliases": ["saccharin", "e954", "ins 954"],
+      "severity": "medium",
       "reason": "Artificial sweetener"
     },
     {
@@ -73,16 +133,46 @@
       "reason": "Flavour enhancer (MSG)"
     },
     {
+      "id": "ins_627",
+      "aliases": ["disodium guanylate", "e627", "ins 627"],
+      "severity": "low",
+      "reason": "Flavour enhancer (Disodium guanylate / INS 627)"
+    },
+    {
+      "id": "ins_631",
+      "aliases": ["disodium inosinate", "e631", "ins 631"],
+      "severity": "low",
+      "reason": "Flavour enhancer (Disodium inosinate / INS 631)"
+    },
+    {
+      "id": "ins_635",
+      "aliases": ["ribonucleotides", "e635", "ins 635"],
+      "severity": "low",
+      "reason": "Flavour enhancer (Ribonucleotides / INS 635)"
+    },
+    {
       "id": "ins_407",
       "aliases": ["carrageenan", "e407", "ins 407"],
       "severity": "medium",
       "reason": "Thickener — some studies flag gut irritation"
     },
     {
+      "id": "ins_466",
+      "aliases": ["carboxymethyl cellulose", "carboxymethylcellulose", "cellulose gum", "e466", "ins 466"],
+      "severity": "medium",
+      "reason": "Thickener (CMC / INS 466) — some studies flag gut irritation"
+    },
+    {
+      "id": "ins_433",
+      "aliases": ["polysorbate 80", "e433", "ins 433"],
+      "severity": "medium",
+      "reason": "Emulsifier (Polysorbate 80 / INS 433) — some studies flag gut irritation"
+    },
+    {
       "id": "palm_oil",
       "aliases": ["palm oil", "palm kernel oil", "palmolein", "refined palmolein", "palmolew", "palmoleir"],
-      "severity": "medium",
-      "reason": "Palm oil — high saturated fat (~50%); limit if watching heart health"
+      "severity": "info",
+      "reason": "Palm oil — high saturated fat (~50%), which the nutrition score already counts"
     },
     {
       "id": "artificial_flavour",
@@ -92,7 +182,14 @@
     },
     {
       "id": "sodium_benzoate_combo",
-      "aliases": ["sodium metabisulphite", "sodium metabisulfite", "e223"],
+      "aliases": [
+        "sodium metabisulphite", "sodium metabisulfite", "e223", "ins 223",
+        "potassium metabisulphite", "potassium metabisulfite", "e224", "ins 224",
+        "sulphur dioxide", "sulfur dioxide", "e220", "ins 220",
+        "sodium sulphite", "sodium sulfite", "e221", "ins 221",
+        "sodium bisulphite", "sodium bisulfite", "e222", "ins 222",
+        "e225", "ins 225", "e226", "ins 226", "e227", "ins 227", "e228", "ins 228"
+      ],
       "severity": "medium",
       "reason": "Sulphite preservative — sensitivity risk"
     },

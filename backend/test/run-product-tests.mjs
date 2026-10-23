@@ -16,9 +16,18 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assessNutritionCoherence,
+  isConfidentLabelNutrition,
+  normalizeOcrText,
   parseBestNutritionBlock,
   parseNutritionTable,
 } from '../scoring/nutritionParse.js';
+import {
+  computeNutriScore,
+  estimateFruitVegLegumePercent,
+  hasNonNutritiveSweeteners,
+  nutriScoreCategory,
+  nutritionScoreFromNutriScore,
+} from '../scoring/nutriScore.js';
 import { scoreAdditives, splitIngredients } from '../scoring/ingredients.js';
 import { buildMultiVariantAnalysis } from '../scoring/variants.js';
 import {
@@ -32,14 +41,16 @@ import { mergeProductData } from '../services/merge.js';
 import { isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
 import { cacheKey, setCached } from '../services/cache.js';
 import { createOcrLimiter } from '../services/ocrLimiter.js';
-import { cgroupCpuShare } from '../services/ocrTiming.js';
+import { cgroupCpuShare, cgroupMemoryLimit } from '../services/ocrTiming.js';
+import { linesFromBoxes, paddleOcrWanted, recognizeWithPaddle } from '../services/paddleOcr.js';
 import { detectProduce } from '../scoring/produce.js';
 import { matchByBarcode, matchByName, normalizeBarcode } from '../services/offIndex.js';
 import { readGalleryLabel, sharedLabelKey, galleryImageIds } from '../services/sharedLabels.js';
 import { analyzeBatch, analyzeProduct, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
 import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
-import { scoreProcessing } from '../scoring/health.js';
+import { buildHealthScore, scoreProcessing } from '../scoring/health.js';
+import { scoreMaterials } from '../scoring/materials.js';
 
 const LIVE = process.argv.includes('--live');
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -519,10 +530,44 @@ async function runSharedLabelTests() {
     readLabel: async () => {
       throw new Error('OCR should not run when the barcode is known');
     },
+    // A Tesseract host: the record is enough.
+    labelOutranksOff: false,
   });
   expect(
     'a pack barcode Open Food Facts knows',
     viaBarcode.source === 'open_food_facts' && viaBarcode.offCode === '8904004400762' && viaBarcode.imageId === ids[1]
+  );
+  // A PaddleOCR host reads the label too: its read outranks the record.
+  const knownBarcode = {
+    fetchImage: async (url) => ({ buffer: Buffer.from(url), contentType: 'image/jpeg' }),
+    decodeBarcodes: async (buffer) => (buffer.toString().includes(ids[1]) ? ['8904004400762'] : []),
+    lookupBarcode: async ([code]) => ({
+      barcode: code,
+      product: { nutriments: { 'energy-kcal_100g': 584, proteins_100g: 11.6, sugars_100g: 2.6 } },
+    }),
+    labelOutranksOff: true,
+  };
+  const labelAndBarcode = await readGalleryLabel(ids, {
+    ...knownBarcode,
+    readLabel: async () => ({
+      nutrition: { energy_kcal: 546, protein_g: 6.9, carbs_g: 54.9, sugar_g: 1.1, fat_g: 33.2, saturated_fat_g: 14.9 },
+      nutritionConfident: true,
+      nutritionEngine: 'paddle',
+    }),
+  });
+  expect(
+    'PaddleOCR host: the label is read, and the barcode is kept to fill gaps',
+    labelAndBarcode.source === 'label_ocr' &&
+      labelAndBarcode.engine === 'paddle' &&
+      labelAndBarcode.offCode === '8904004400762'
+  );
+  const barcodeOnly = await readGalleryLabel(ids, {
+    ...knownBarcode,
+    readLabel: async () => ({ nutrition: { energy_kcal: 546 }, nutritionConfident: false }),
+  });
+  expect(
+    'PaddleOCR host: an unsure read falls back to the barcode record',
+    barcodeOnly.source === 'open_food_facts' && barcodeOnly.offCode === '8904004400762'
   );
   expect(
     'images come from Amazon by ID only',
@@ -626,6 +671,134 @@ function runEstimateSanityTests() {
   expect('staples are not ultra-processed', scoreProcessing({ ingredientsText: 'Iodised salt, anticaking agent (INS 551)' }).nova == null);
 }
 
+/**
+ * The nutrition part is our own Nutri-Score, read from whatever source has the
+ * values: real values outside snack ranges survive, labels' sodium counts as
+ * salt, and one pack gets one score from its label or from Open Food Facts.
+ */
+function runNutritionScoreTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`nutrition score — ${label}`);
+    }
+  };
+  const score = (merged) => buildHealthScore(merged, scoreAdditives(merged.ingredientsText || ''));
+  const item = (health, key) => health.components.macros.items.find((i) => i.key === key);
+
+  // Open Food Facts values are real even outside OCR's usual snack ranges.
+  const ghee = score({
+    title: 'Pure Cow Ghee 1L',
+    ingredientsText: 'Milk fat',
+    nutrition: { per: '100g', energy_kcal: 899, protein_g: 0, carbs_g: 0, sugar_g: 0, fat_g: 99.9, saturated_fat_g: 63.6, salt_g: 0 },
+  });
+  expect('ghee keeps its 99.9 g fat', item(ghee, 'fat_g')?.value === 99.9);
+  expect('ghee keeps its 63.6 g saturated fat (bad)', item(ghee, 'saturated_fat_g')?.status === 'bad');
+  expect('ghee is graded on the fats table, E', ghee.components.nutriscore.table === 'fats' && ghee.components.nutriscore.grade === 'E');
+  const sugar = score({
+    title: 'Organic Jaggery Powder',
+    ingredientsText: 'Jaggery',
+    nutrition: { per: '100g', energy_kcal: 368, protein_g: 0.7, carbs_g: 91.3, sugar_g: 90.3, fat_g: 0, saturated_fat_g: 0, salt_g: 0 },
+  });
+  expect('jaggery keeps its 90.3 g sugar', item(sugar, 'sugar_g')?.value === 90.3 && item(sugar, 'sugar_g').status === 'bad');
+  expect('jaggery is Nutri-Score E', sugar.components.nutriscore.grade === 'E');
+
+  // Clean label columns are read as printed, not squeezed into snack ranges.
+  const gheeLabel =
+    'Nutrition Information\nNutrient Per 100g\nEnergy (kcal) 899\nProtein (g) 0.0\nCarbohydrate (g) 0.0\nTotal Sugars (g) 0.0\nAdded Sugars (g) 0.0\nTotal Fat (g) 99.9\nSaturated Fat (g) 62.5\nTrans Fat (g) 1.0\nCholesterol (mg) 250\nSodium (mg) 0';
+  const gheeRead = parseBestNutritionBlock(gheeLabel);
+  expect('ghee label: fat 99.9 g as printed', gheeRead?.fat_g === 99.9 && gheeRead.saturated_fat_g === 62.5 && gheeRead.energy_kcal === 899);
+  expect('ghee label is a confident read', isConfidentLabelNutrition(gheeRead, gheeLabel));
+  const sugarLabel =
+    'Nutrition Information\nNutrient Per 100g\nEnergy (kcal) 398\nProtein (g) 0.0\nCarbohydrate (g) 99.5\nTotal Sugars (g) 99.5\nTotal Fat (g) 0.0\nSaturated Fat (g) 0.0\nSodium (mg) 1';
+  expect('sugar label: 99.5 g sugar, not 0', parseBestNutritionBlock(sugarLabel)?.sugar_g === 99.5);
+  const honeyLabel =
+    'Nutrition Information\nNutrient Per 100g\nEnergy (kcal) 320\nProtein (g) 0.3\nCarbohydrate (g) 80.0\nTotal Sugars (g) 78.0\nTotal Fat (g) 0.0\nSaturated Fat (g) 0.0\nSodium (mg) 8';
+  expect('honey label: 78 g sugar, not 7.8', parseBestNutritionBlock(honeyLabel)?.sugar_g === 78);
+  const serveFirst =
+    'Nutrition Facts\nTypical values Per serve (30g) Per 100g\nEnergy (kcal) 150 500\nProtein (g) 3.0 10.0\nCarbohydrate (g) 18.0 60.0\nTotal Sugars (g) 6.0 20.0\nTotal Fat (g) 7.5 25.0\nSaturated Fat (g) 3.0 10.0\nSodium (mg) 150 500';
+  expect('a serve-first table reads its per-100 g column', parseBestNutritionBlock(serveFirst)?.energy_kcal === 500);
+  const droppedDecimal =
+    'NUTRITION INFORMATION per 100g\nEnergy (kcal) 526\nProtein (g) 5.6\nCarbohydrate (g) 61.2\nTotal Sugars (g) 60\nTotal Fat (g) 29.5\nSaturated fat (g) 13.8\nSodium (mg) 758.8';
+  expect('a whole-number sugar among decimals is not read as printed', !parseBestNutritionBlock(droppedDecimal)?._printedColumn);
+
+  // Labels print sodium; the score counts it as salt and shows it as printed.
+  const chips = {
+    title: 'Masala Potato Chips 52g',
+    ingredientsText: 'Potato, edible vegetable oil (palmolein), seasoning (salt, spices)',
+    nutrition: { per: '100g', energy_kcal: 546, protein_g: 6.9, carbs_g: 54.9, sugar_g: 1.1, fat_g: 33.2, saturated_fat_g: 14.9, sodium_mg: 676 },
+  };
+  const fromLabel = score(chips);
+  const sodium = item(fromLabel, 'sodium_mg');
+  expect('sodium shows as printed (676 mg)', sodium?.value === 676 && sodium.unit === 'mg');
+  expect('676 mg sodium is 1.69 g salt: bad', sodium?.status === 'bad');
+  const fromOff = score({ ...chips, nutrition: { ...chips.nutrition, sodium_mg: undefined, salt_g: 1.69 } });
+  expect('same pack, same score from its label (sodium) or Open Food Facts (salt)', fromLabel.total === fromOff.total);
+  expect('chips are Nutri-Score E', fromLabel.components.nutriscore.grade === 'E');
+  const noSalt = score({ ...chips, nutrition: { ...chips.nutrition, sodium_mg: undefined } });
+  expect(
+    'no salt value: the best grade it can have, said so',
+    noSalt.components.nutriscore.partial?.includes('salt_g') && noSalt.rationale.some((r) => /at best/.test(r.text))
+  );
+
+  // The total blends nutrition 60%, processing 25%, additives 15%.
+  const parts = fromLabel.components;
+  expect(
+    'total is 60/25/15 of nutrition, processing, additives',
+    fromLabel.total === Math.round(parts.macros.score * 0.6 + parts.processing.score * 0.25 + parts.additives.score * 0.15)
+  );
+  expect('Nutri-Score is shown, not weighted twice', parts.nutriscore.score == null && parts.nutriscore.grade === 'E');
+
+  // Nutri-Score 2023 tables (Open Food Facts' implementation).
+  const ns = (title, n, opts = {}) => computeNutriScore(n, { ...nutriScoreCategory({ title, nutrition: n }, opts), ...opts });
+  const peanutButter = ns('Crunchy Unsweetened Peanut Butter', { energy_kcal: 609, protein_g: 25, sugar_g: 3.1, fat_g: 50, saturated_fat_g: 7.8, fiber_g: 9.4, salt_g: 0.1 });
+  expect('peanut butter: fats table, A', peanutButter?.table === 'fats' && peanutButter.grade === 'a' && peanutButter.points === -9);
+  expect('"No Palm Oil" chips are not graded as an oil', nutriScoreCategory({ title: 'Ragi Chips | No Maida, No Palm Oil' }).table === 'general');
+  const paneer = ns('Amul Fresh Paneer 200g', { energy_kcal: 288, protein_g: 18.9, sugar_g: 2.4, fat_g: 22.8, saturated_fat_g: 14, salt_g: 0.1 });
+  expect('paneer counts its protein like cheese', paneer?.proteinCounted === true && paneer.grade === 'c');
+  const cola = { energy_kcal: 42, protein_g: 0, sugar_g: 10.6, fat_g: 0, saturated_fat_g: 0, salt_g: 0.02 };
+  expect('cola: beverage table, E', ns('Cola 750ml', cola, { beverage: true })?.grade === 'e');
+  expect('"Sweeteners (951, 950)" are sweeteners', hasNonNutritiveSweeteners('Carbonated water, sweeteners (951, 950)'));
+  const diet = ns('Diet Cola', { ...cola, energy_kcal: 0.4, sugar_g: 0 }, { beverage: true, sweeteners: true });
+  expect('a sweetened diet drink loses 4 points', diet?.points === 4 && diet.grade === 'c');
+  expect('packaged drinking water is A', ns('Packaged Drinking Water 1L', { energy_kcal: 0, sugar_g: 0, saturated_fat_g: 0, salt_g: 0 }, { beverage: true })?.grade === 'a');
+  const bands = [[0, 'A'], [1, 'B'], [3, 'C'], [11, 'D'], [19, 'E']];
+  expect(
+    'each Nutri-Score grade lands in the same letter of our scale',
+    bands.every(([points, letter]) => gradeOf(nutritionScoreFromNutriScore({ points, table: 'general' })) === letter) &&
+      gradeOf(nutritionScoreFromNutriScore({ points: -6, table: 'fats' })) === 'A' &&
+      gradeOf(nutritionScoreFromNutriScore({ points: -5, table: 'fats' })) === 'B'
+  );
+  const nutrition = (points, table = 'general') => nutritionScoreFromNutriScore({ points, table });
+  expect('E spreads from 40 down: chips at 24 points score 34', nutrition(19) === 39 && nutrition(24) === 34);
+  expect('E bottoms out at 15', nutrition(40) === 15 && nutrition(55) === 15 && nutrition(30, 'beverage') === 15);
+  expect('fruit share from ingredient percentages', estimateFruitVegLegumePercent('Water, Mango Pulp (25%), Sugar') === 25);
+  expect('a single-fruit product is 100% fruit', estimateFruitVegLegumePercent('Dates') === 100);
+  expect('potato is not a vegetable for Nutri-Score', estimateFruitVegLegumePercent('Potato (83%), Edible Vegetable Oil') == null);
+
+  // Processing from the ingredient list, NOVA-style.
+  expect('one ingredient: minimally processed', scoreProcessing({ ingredientsText: 'Rolled oats' }).novaGuess === 1);
+  expect('added salt: processed', scoreProcessing({ ingredientsText: 'Peanuts, salt' }).score === 55);
+
+  // One family, one treatment.
+  const flags = (text) => scoreAdditives(text).flags.map((f) => f.name);
+  expect('carmoisine flagged like the other azo colours', flags('Sugar, colour (122)').includes('Ins 122'));
+  expect('brilliant blue flagged', flags('Sugar, colour (INS 133)').includes('Ins 133'));
+  expect('sucralose flagged like aspartame', flags('Water, sweetener (sucralose)').includes('Sucralose'));
+  expect('flavour enhancers 627/631 flagged like MSG', flags(laysSeasoningForFlags).includes('Disodium Guanylate'));
+  const palm = scoreAdditives('Wheat flour, palm oil, salt');
+  expect('palm oil is shown but costs no additive points', palm.flags.some((f) => f.name === 'Palm Oil') && palm.score === 100);
+}
+
+const laysSeasoningForFlags =
+  'Potato (83%), Edible Vegetable Oil, *Seasoning (Spices and condiments, Maltodextrin, Iodised Salt, Sugar, Flavour Enhancers (627, 631)).';
+
+/** @param {number} total */
+function gradeOf(total) {
+  return total >= 85 ? 'A' : total >= 70 ? 'B' : total >= 55 ? 'C' : total >= 40 ? 'D' : 'E';
+}
+
 /** Snacks named after their produce ("Aloo Bhujia") must not score as fresh vegetables. */
 function runProduceDetectionTests() {
   const snackIngredients = 'Potato, gram flour, edible vegetable oil, moth bean flour, salt, spices';
@@ -683,6 +856,69 @@ function runCpuShareTests() {
       failures.push(`CPU share — ${label}: got ${actual}, expected ${expected}`);
     }
   }
+  const memoryCases = [
+    ['cgroup v2 limit', reader({ '/sys/fs/cgroup/memory.max': '536870912\n' }), 536870912],
+    ['cgroup v2 unlimited', reader({ '/sys/fs/cgroup/memory.max': 'max\n' }), null],
+    ['cgroup v1 limit', reader({ '/sys/fs/cgroup/memory/memory.limit_in_bytes': '2147483648\n' }), 2147483648],
+    ['cgroup v1 unlimited', reader({ '/sys/fs/cgroup/memory/memory.limit_in_bytes': '9223372036854771712\n' }), null],
+    ['no cgroup files', reader({}), null],
+  ];
+  for (const [label, read, expected] of memoryCases) {
+    const actual = cgroupMemoryLimit(read);
+    if (actual === expected) passed++;
+    else {
+      failed++;
+      failures.push(`memory limit — ${label}: got ${actual}, expected ${expected}`);
+    }
+  }
+}
+
+/** PaddleOCR's text boxes become the reading-order rows the label parsers read. */
+function runPaddleOcrTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`PaddleOCR — ${label}`);
+    }
+  };
+  const box = (text, x, y, w = 60, h = 20) => ({ text, box: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]] });
+  const text = linesFromBoxes([
+    box('495.1', 300, 102),
+    box('Energy (kcal)', 20, 100, 150),
+    box('9%', 420, 101),
+    box('Protein (g)', 20, 130, 150),
+    box('12.0', 300, 131),
+  ]);
+  expect('boxes on one row read left to right, rows top to bottom', text === 'Energy (kcal) 495.1 9%\nProtein (g) 12.0');
+  expect('a printed table read from boxes parses as printed', parseBestNutritionBlock(
+    linesFromBoxes([
+      box('Nutrition Information Per 100g', 20, 40, 300),
+      box('Energy (kcal)', 20, 70, 150), box('899', 300, 71),
+      box('Protein (g)', 20, 100, 150), box('0.0', 300, 101),
+      box('Carbohydrate (g)', 20, 130, 150), box('0.0', 300, 131),
+      box('Total Fat (g)', 20, 160, 150), box('99.9', 300, 161),
+      box('Saturated Fat (g)', 20, 190, 150), box('62.5', 300, 191),
+    ])
+  )?.fat_g === 99.9);
+  // PaddleOCR reads a glued "g" as 9 on every row: "6.9g" → "6.99".
+  const glued = parseBestNutritionBlock(
+    normalizeOcrText(
+      'NUTRITIONAL INFORMATION Per 100g\nEnergy 546kca 5%\nProtein 6.99\nCarbohydate 54.99\nTotal Sugars 1.19\nAdded Sugars 0.79 0.3%\nTotalFat 33.29 10%\nSodum 663mg 7%'
+    )
+  );
+  expect('a table whose gram rows all end in 9 drops the 9', glued?.protein_g === 6.9 && glued?.carbs_g === 54.9 && glued?.fat_g === 33.2);
+  expect('"Sodum" is the sodium row', glued?.sodium_mg === 663);
+  expect(
+    'one value ending in 9 is left alone',
+    /Protein \(g\) 12\.39/.test(
+      normalizeOcrText('Nutrition Information Per 100g\nEnergy (kcal) 408\nProtein (g) 12.39\nCarbohydrate (g) 66.2\nTotal Fat (g) 10.0\nSaturated Fat (g) 1.0')
+    )
+  );
+  expect('OCR_ENGINE=tesseract keeps Tesseract', paddleOcrWanted('tesseract', 64 * 1024 ** 3) === false);
+  expect('OCR_ENGINE=paddle forces PaddleOCR', paddleOcrWanted('paddle', 256 * 1024 ** 2) === true);
+  expect('auto: Render free tier (512 MB) stays on Tesseract', paddleOcrWanted('auto', 512 * 1024 ** 2) === false);
+  expect('auto: a laptop or a 16 GB host uses PaddleOCR', paddleOcrWanted('auto', 16 * 1024 ** 3) === true);
 }
 
 /** Listing batches score page data only; deep-analysis jobs are shared and reused. */
@@ -854,6 +1090,91 @@ async function runCompositionMergeTest() {
     failed++;
     failures.push('composition OCR merge — batch-dependent palmolein disclosure was lost');
   }
+
+  // A confident PaddleOCR label read outranks the barcode's record; the record
+  // fills only what the label doesn't print.
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`label vs Open Food Facts — ${label}`);
+    }
+  };
+  const record = {
+    product_name: "Lay's India's Magic Masala",
+    nutriments: {
+      'energy-kcal_100g': 538.98,
+      proteins_100g: 6.9,
+      carbohydrates_100g: 53.4,
+      sugars_100g: 2.5,
+      fat_100g: 33.1,
+      'saturated-fat_100g': 14.5,
+      fiber_100g: 3.9,
+      salt_100g: 2.07,
+    },
+  };
+  const labelRead = (nutritionEngine) => ({
+    text: 'NUTRITIONAL INFORMATION Per 100g\nEnergy 546 kcal\nProtein 6.9g\nCarbohydrate 54.9g\nTotal Sugars 1.1g\nTotal Fat 33.2g\nSaturated Fat 14.9g\nSodium 663mg',
+    nutrition: { per: '100g', energy_kcal: 546, protein_g: 6.9, carbs_g: 54.9, sugar_g: 1.1, fat_g: 33.2, saturated_fat_g: 14.9, sodium_mg: 663 },
+    nutritionConfident: true,
+    nutritionEngine,
+    sources: ['product_image_ocr'],
+    ocrImageCount: 1,
+  });
+  const page = { retailer: 'test', title: "Lay's Potato Chips - India's Magic Masala" };
+  const paddle = (await mergeProductData(page, record, labelRead('paddle'))).merged;
+  expect('a PaddleOCR read keeps its own values', paddle.nutrition.energy_kcal === 546 && paddle.nutrition.sugar_g === 1.1);
+  expect('the record fills what the label lacks (fibre)', paddle.nutrition.fiber_g === 3.9);
+  expect("the label's sodium stands over the record's salt", paddle.nutrition.sodium_mg === 663 && paddle.nutrition.salt_g == null);
+  expect('the result says the label won', paddle.labelOverOff === true);
+  expect(
+    'its rationale credits the label',
+    buildHealthScore(paddle, scoreAdditives('')).rationale.some((r) => /read from this pack’s label/.test(r.text))
+  );
+  const tesseract = (await mergeProductData(page, record, labelRead('tesseract'))).merged;
+  expect('a Tesseract read still defers to the record', tesseract.nutrition.energy_kcal === 538.98 && !tesseract.labelOverOff);
+  const unsure = (await mergeProductData(page, record, { ...labelRead('paddle'), nutritionConfident: false, text: 'Energy 546' })).merged;
+  expect('an unsure PaddleOCR read defers too', unsure.nutrition.energy_kcal === 538.98 && !unsure.labelOverOff);
+}
+
+/** Each percentage belongs to the material it is printed next to. */
+function runMaterialCompositionTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`materials — ${label}`);
+    }
+  };
+  const read = (materialsText) => {
+    const r = scoreMaterials({ materialsText });
+    return {
+      score: r ? Math.round(50 + r.scoreDelta) : null,
+      pct: Object.fromEntries((r?.detected || []).map((d) => [d.id, d.percent ?? null])),
+    };
+  };
+  const lining = read('95% polyester and cotton lining');
+  expect('"95% polyester and cotton lining": the 95% is polyester', lining.pct.polyester === 95 && lining.pct.cotton === null);
+  expect('…so it scores like polyester, not cotton', lining.score === 25);
+  expect('"5% spandex and organic cotton": the 5% is spandex', read('5% spandex and organic cotton blend').pct.spandex === 5);
+  const after = read('Cotton 95%, Elastane 5%');
+  expect('material-first lists pair too ("Cotton 95%")', after.pct.cotton === 95 && after.pct.spandex === 5);
+  expect('an unlisted material takes what is left (60% cotton → 40% polyester)', read('60% cotton, polyester').score === 56);
+  expect('beside a full 100%, an unlisted material is a minor part', read('Shell: 100% nylon. Lining: polyester').score === 22);
+  expect('"plastic-free" is not plastic', !('plastic' in read('Plastic-free packaging, 100% bamboo toothbrush').pct));
+  expect('"silky" is not silk', read('Silky smooth satin finish').score === null);
+  expect('"100% Cotton" keeps its 100%', read('Fabric type: 100% Cotton').pct.cotton === 100);
+
+  const byName = buildHealthScore(
+    {
+      title: 'Potato Chips',
+      offEnriched: true,
+      offMatchedBy: 'name',
+      nutrition: { per: '100g', energy_kcal: 531, protein_g: 6.6, carbs_g: 51.9, sugar_g: 1.6, fat_g: 33, saturated_fat_g: 14.9, salt_g: 1.69 },
+    },
+    scoreAdditives('')
+  );
+  expect('a name match is not called a barcode match', byName.rationale.some((r) => /matched by brand and product name/.test(r.text)));
 }
 
 /**
@@ -943,6 +1264,21 @@ async function runLive(fixture) {
       failed++;
       failures.push(`${context} — nutrition OCR threw: ${e.message}`);
     }
+
+    // PaddleOCR reads the same photo in one pass (where it is installed).
+    try {
+      const text = await recognizeWithPaddle(await download(liveImages.nutrition));
+      if (text != null) {
+        // As the pipeline does (applyOcrText), normalize before parsing.
+        const parsed = parseBestNutritionBlock(normalizeOcrText(text));
+        for (const [field, expected] of Object.entries(liveExpected.nutrition)) {
+          check(`${context} PaddleOCR`, field, parsed?.[field], expected);
+        }
+      }
+    } catch (e) {
+      failed++;
+      failures.push(`${context} — PaddleOCR threw: ${e.message}`);
+    }
   }
 }
 
@@ -960,13 +1296,16 @@ runCacheKeyTests();
 runCorsPolicyTests();
 runProduceDetectionTests();
 runEstimateSanityTests();
+runNutritionScoreTests();
 await runOffIndexTests();
 await runSharedLabelTests();
 runCpuShareTests();
+runPaddleOcrTests();
 await runOcrLimiterTests();
 await runBatchAndJobTests();
 await runOcrMemoTests();
 await runCompositionMergeTest();
+runMaterialCompositionTests();
 
 for (const file of files) {
   const fixture = JSON.parse(readFileSync(join(FIXTURES_DIR, file), 'utf8'));

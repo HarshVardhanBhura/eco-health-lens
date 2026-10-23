@@ -1,6 +1,7 @@
-# Option A: run backend tests on GitHub when backend code changes.
+# Runs the backend tests when backend code changes, and deploys main to the
+# Hugging Face Space once they pass (README: "Deploying to Hugging Face").
 # Render auto-deploy (if enabled in the Render dashboard) is separate — it deploys
-# on push to main regardless of this job. Use the Actions tab to see if tests passed.
+# on push to main regardless of this workflow. Use the Actions tab to see results.
 
 name: Backend CI
 
@@ -9,16 +10,23 @@ on:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'deploy/hf-space/**'
       - '.github/workflows/backend-ci.yml'
   pull_request:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'deploy/hf-space/**'
       - '.github/workflows/backend-ci.yml'
+  workflow_dispatch:
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # 24 runs on Hugging Face (backend/Dockerfile), 20 on Render (backend/.node-version).
+        node-version: ['20', '24']
     defaults:
       run:
         working-directory: backend
@@ -30,12 +38,86 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node-version }}
           cache: npm
           cache-dependency-path: backend/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+        env:
+          # onnxruntime-node would download its CUDA (GPU) libraries; tests run on the CPU.
+          ONNXRUNTIME_NODE_INSTALL: skip
 
       - name: Run offline product tests
         run: npm test
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build the image the Space builds
+        run: docker build -t ecohealth-backend backend
+
+      - name: Read an image with PaddleOCR inside it
+        run: |
+          docker run --rm -i ecohealth-backend node --input-type=module <<'EOF'
+          import sharp from 'sharp';
+          import { recognizeWithPaddle } from '/app/services/paddleOcr.js';
+          const blank = await sharp({ create: { width: 320, height: 120, channels: 3, background: '#fff' } })
+            .png()
+            .toBuffer();
+          if (typeof (await recognizeWithPaddle(blank)) !== 'string') throw new Error('PaddleOCR did not run');
+          console.log('PaddleOCR runs in the image');
+          EOF
+
+      - name: Serve /v1/health from it
+        run: |
+          docker run -d --name api -p 7860:7860 ecohealth-backend
+          for _ in $(seq 1 30); do curl -fsS localhost:7860/v1/health && exit 0; sleep 1; done
+          docker logs api
+          exit 1
+
+  deploy-hf-space:
+    name: Deploy to Hugging Face
+    needs: [test, image]
+    # Off until the repository has the HF_SPACE_ID variable and HF_TOKEN secret.
+    if: github.ref == 'refs/heads/main' && vars.HF_SPACE_ID != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-hf-space
+      cancel-in-progress: true
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage the Space
+        # backend/ without its tests and dev scripts, with the Space card as README.md.
+        run: |
+          mkdir "$RUNNER_TEMP/space"
+          git archive HEAD backend | tar -x --strip-components=1 -C "$RUNNER_TEMP/space"
+          rm -rf "$RUNNER_TEMP/space/test" "$RUNNER_TEMP/space/scripts"
+          cp deploy/hf-space/README.md "$RUNNER_TEMP/space/README.md"
+
+      - name: Install the Hugging Face CLI
+        run: pipx install huggingface_hub==2.2.0
+
+      - name: Upload to the Space
+        # --delete drops Space files that are no longer in backend/.
+        run: >-
+          hf upload "$HF_SPACE_ID" "$RUNNER_TEMP/space" .
+          --repo-type=space --delete="*"
+          --commit-message="Deploy ${GITHUB_SHA::7} from GitHub"
+
+      - name: Wait for the Space to build and start
+        # A moment for Hugging Face to start the rebuild, so the wait doesn't
+        # see the previous build still running.
+        run: |
+          sleep 30
+          hf spaces wait "$HF_SPACE_ID" --timeout 30m

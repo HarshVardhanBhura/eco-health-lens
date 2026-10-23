@@ -23,7 +23,10 @@ backend/
 ├── services/cache.js, merge.js, openFoodFacts.js
 ├── scoring/health.js, eco.js, ingredients.js, detectProductType.js
 ├── data/additives.json, cache.json (created at runtime)
-└── scripts/health-check.js, generate-icons.js
+├── scripts/health-check.js, generate-icons.js
+└── Dockerfile                     # image for the Hugging Face Space
+
+deploy/hf-space/README.md          # Hugging Face Space card
 ```
 
 ## Quick start
@@ -71,7 +74,8 @@ natural sugar) rather than penalising the score.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `ALLOWED_EXTENSION_IDS` | any extension | Comma-separated extension IDs given CORS access. Web pages are always refused. Set it on Render to the Web Store ID (shown on `chrome://extensions` and in the store URL), plus your unpacked dev ID if you point dev builds at Render. |
+| `ALLOWED_EXTENSION_IDS` | any extension | Comma-separated extension IDs given CORS access. Web pages are always refused. Set it on the production host (Hugging Face Space variables, or Render) to the Web Store ID (shown on `chrome://extensions` and in the store URL), plus your unpacked dev ID if you point dev builds at production. |
+| `OCR_ENGINE` | `auto` | `paddle`, `tesseract` or `auto`. `auto` reads label photos with PaddleOCR when it is installed and the host has at least 2 GB of memory, otherwise with Tesseract (Render's free tier, 512 MB, stays on Tesseract). See [Label OCR engines](#label-ocr-engines). |
 | `OCR_CONCURRENCY` | `1` | Pack-image analyses (barcode decode + OCR) run at once; each holds a Tesseract worker (~100–200 MB). |
 | `OCR_MAX_QUEUE` | `2` | Image requests allowed to wait for a slot; beyond that the API returns `503` with `Retry-After`. |
 | `OCR_MAX_WAIT_MS` | `10000` | Longest wait for a slot before `503`. Time spent waiting comes out of that request's OCR budget (min 8 s). |
@@ -85,11 +89,44 @@ The backend cache is keyed on the full request content (page data and images; th
 ignored), so a stored result is only reused for an identical request — never served to a
 client that sent different data.
 
-Pack-image reads are also memoized in memory, per Tesseract / zxing pass, by a hash of the exact
-pixels that pass reads plus the engine settings (`backend/services/ocrMemo.js`). A product image
-already read for one user is reused for the next without running Tesseract again, and client
-page text never enters that key. The memo (~16 MB, least-recently-used eviction) resets when the
-server restarts.
+Pack-image reads are also memoized in memory, per PaddleOCR / Tesseract / zxing pass, by a hash of
+the exact pixels that pass reads plus the engine settings (`backend/services/ocrMemo.js`). A
+product image already read for one user is reused for the next without running OCR again, and
+client page text never enters that key. The memo (~16 MB, least-recently-used eviction) resets
+when the server restarts.
+
+#### Label OCR engines
+
+Label photos are read with **PaddleOCR** (PP-OCRv4 on ONNX Runtime, via the optional dependency
+`@gutenye/ocr-node`; `backend/services/paddleOcr.js`) where the host can run it, and with
+**Tesseract** otherwise. It is all local: no API calls and no per-image cost. On 10 label photos
+with known values (the live-test fixtures plus Lay's and Troovy back-of-pack tables), the label
+pipeline (`extractFromProductImages`, production time limits, one 32-core laptop) read:
+
+| Engine | Values read correctly | Time per photo |
+|---|---|---|
+| PaddleOCR | 39 of 39, every table confident (one pass) | ~2.9 s |
+| Tesseract | 13 of 39; 7 of the 10 photos ran out of their 12 s window | ~9 s |
+
+Given unlimited time (dozens of crop / contrast / page-mode passes, ~37 s a photo), Tesseract
+reaches 29 of 45 values on 11 photos.
+
+PaddleOCR reads bordered back-of-pack tables Tesseract never did (Lay's Magic Masala, Troovy).
+Tesseract stays as the fallback: where PaddleOCR is not installed or the host has too little
+memory, and for a photo whose PaddleOCR text looks like a nutrition table that is not yet complete.
+
+A confident PaddleOCR read of the pack's own table outranks the barcode's Open Food Facts record,
+which can be out of date or scaled up from a small serving; the record only fills what the label
+doesn't print (often fibre), and the label's sodium stands over the record's salt
+(`backend/services/merge.js`). So on a PaddleOCR host a product page reads its label even when
+the barcode has already found a record. A Tesseract read still defers to the record, since
+Tesseract can be confidently wrong.
+
+PaddleOCR needs memory: a pass peaks near 600 MB with ONNX Runtime's memory arena off, which it
+is below 6 GB, and near 1.5 GB with it on (about 1.7× faster). `onnxruntime-node` adds ~300 MB to
+`node_modules`. Because of the memory, `OCR_ENGINE=auto` keeps Render's free tier on Tesseract;
+a host with more memory (for example a Hugging Face Space, 16 GB) gets PaddleOCR. See
+[Deploying to Hugging Face](#deploying-to-hugging-face-paddleocr).
 
 ### 2. Extension icons (once)
 
@@ -153,11 +190,67 @@ Mitigation — a free external pinger that hits `GET /v1/health` every ~10–14 
 
 `/v1/health` is intentionally lightweight (it does **not** load the OCR stack), so frequent pings are cheap. This keeps the instance warm during waking hours; the very first request after a long idle (e.g. overnight) may still cold-start, which the extension now surfaces as "Waking up server…" and auto-retries.
 
+## Deploying to Hugging Face (PaddleOCR)
+
+Render's free tier (512 MB) can only run Tesseract. A Hugging Face Docker Space on the free
+**CPU Basic** hardware (2 vCPU, 16 GB) has room for PaddleOCR. The image is built from
+`backend/Dockerfile`, and the Space card is `deploy/hf-space/README.md`.
+
+- Hugging Face only lets **PRO** accounts ($9/month) create Docker Spaces. The CPU Basic hardware
+  itself has no hourly cost.
+- Free hardware **goes to sleep** when nobody uses it, and the next request waits for it to start.
+- The disk is wiped on every restart, so the result cache and shared label reads start empty. To
+  keep them, attach a [Storage Bucket](https://huggingface.co/docs/hub/spaces-sdks-docker#data-persistence)
+  (mounted at `/data`) and set the Space variable `CACHE_FILE=/data/cache.json`.
+
+**One-time setup**
+
+1. [Create a Space](https://huggingface.co/new-space): SDK **Docker** (blank), hardware
+   **CPU Basic**, visibility **Protected**. A protected Space keeps the code private, while the
+   app is still public at `https://<owner>-<space>.hf.space`. A public Space shows its code to
+   everyone.
+2. In the Space's **Settings** → **Variables and secrets**, add the variable
+   `ALLOWED_EXTENSION_IDS` set to the Web Store extension ID.
+3. Create a [Hugging Face access token](https://huggingface.co/settings/tokens): fine-grained,
+   with write access to this Space only.
+4. In GitHub, open the repo's **Settings** → **Secrets and variables** → **Actions**. Add the
+   secret `HF_TOKEN` (that token) and the variable `HF_SPACE_ID` (`<owner>/<space>`).
+5. Deploy (below), then point the extension at the Space (`PRODUCTION_API_BASE_URL` in
+   `extension/shared/config.js`) and publish a new version.
+
+**Deploys**
+
+Each push to `main` that touches `backend/**` runs **Backend CI**. Once the tests pass, its
+**Deploy to Hugging Face** job uploads `backend/` (without `test/` and `scripts/`) with the Space
+card. Hugging Face then rebuilds the image, and the job waits until the Space is running again.
+To deploy without a push: **Actions** → **Backend CI** → **Run workflow** on `main`.
+
+Then check it:
+
+```powershell
+Invoke-RestMethod https://<owner>-<space>.hf.space/v1/health
+```
+
+After the first label read, the Space's **Logs** tab shows
+`OCR engine: PaddleOCR (PP-OCRv4), Tesseract as fallback`.
+
+**Run the image locally**
+
+```powershell
+docker build -t ecohealth-backend backend
+docker run --rm -p 7860:7860 ecohealth-backend
+```
+
+On Linux x64, `npm install` makes `onnxruntime-node` download its CUDA (GPU) libraries unless
+`ONNXRUNTIME_NODE_INSTALL=skip` is set. The backend only uses the CPU. The Dockerfile and CI set
+the variable; on Render, add it under **Environment**.
+
 ## CI and Render deploy (Option A)
 
 ### GitHub Actions — backend tests
 
-On every **push** or **pull request** to `main` that touches `backend/**`, GitHub runs:
+On every **push** or **pull request** to `main` that touches `backend/**`, GitHub runs, on Node 20
+(Render) and Node 24 (the Docker image):
 
 ```text
 npm ci && npm test   # offline fixture suite in backend/test/
@@ -165,7 +258,8 @@ npm ci && npm test   # offline fixture suite in backend/test/
 
 - See results: GitHub repo → **Actions** → workflow **Backend CI**
 - Green check = tests passed on GitHub (same offline suite as local `npm test`)
-- This does **not** deploy anything; it only validates code
+- On `main`, once the tests pass, it deploys to the Hugging Face Space if one is set up (see
+  [Deploying to Hugging Face](#deploying-to-hugging-face-paddleocr)). It never deploys to Render.
 
 ### Render — auto-deploy on push to `main`
 
@@ -266,7 +360,7 @@ kept when it can't.
 |---|----------|----------------|----------------|
 | 1 | Food, full nutrition + ingredients | Health score, apple icon | Macro bars, colored ingredients, sub-scores |
 | 2 | Food, ingredients only (no nutrition table) | Score, medium/low confidence | Warning about partial data |
-| 3 | Food, OFF barcode hit | Score; sources include `open_food_facts` | Nutri-Score / NOVA when OFF provides |
+| 3 | Food, OFF barcode hit | Score; sources include `open_food_facts` | Nutri-Score (computed from the nutrition) and NOVA when OFF provides it |
 | 4 | Food, OFF miss | Page-only scoring | `sources`: `page` |
 | 5 | Non-food (electronics, etc.) | Eco score, leaf icon | Eco rationale list |
 | 6 | Non-food, no eco signals | Eco ~50 | “Not enough data” message |
@@ -283,19 +377,41 @@ kept when it can't.
 | POST | `/v1/jobs` | Product payload → `202 { jobId, status }`. Runs the deep analysis (pack-image OCR, full budget) in the background; identical payloads share one job. |
 | GET | `/v1/jobs/:id` | `{ jobId, status: queued \| running \| done \| error, result?, error? }`. Finished jobs are kept 15 minutes. |
 
-## Scoring (v1)
+## Scoring (v2)
 
-- **Health:** macros 35%, processing 20%, additives 25%, Nutri-Score 20%
+- **Health:** nutrition 60%, processing 25%, additives 15% (`backend/scoring/health.js`).
+  - **Nutrition** is our own Nutri-Score 2023 (`backend/scoring/nutriScore.js`), computed from
+    the per-100 g values whatever their source — a pack-label read, Open Food Facts or a reference
+    table — so one pack gets one grade. It uses the general, fats/oils/nuts/seeds or beverages table
+    by product type, salt from the label's sodium, and fruit/vegetable/pulse content from the
+    ingredient percentages. Its points map onto our bands so a Nutri-Score grade stays in the same
+    letter (A ≥85, B ≥70, C ≥55, D ≥40); E spreads from 40 down to a floor of 15. Open Food Facts'
+    own grade stands in only when energy,
+    sugar, saturated fat or salt is missing. The panel's nutrient bars use the same thresholds.
+  - **Processing** is Open Food Facts' NOVA group when it has one, otherwise a guess from the
+    ingredient list: ultra-processed markers (flavours, colours, emulsifiers, maltodextrin, …),
+    added salt/sugar/fat/additives (processed), or a single ingredient (minimally processed).
+  - **Additives** start at 100 and lose points per flagged additive in `backend/data/additives.json`
+    (high 18, medium 10, low 5). Palm oil is shown but costs nothing there: its saturated fat
+    already counts in the nutrition part.
 - **Eco:** Material/ingredient composition only (no marketing claims or eco labels)
+  (`backend/scoring/materials.js`). Each percentage goes to the material printed next to it
+  ("95% polyester and cotton lining", "Cotton 95%, Elastane 5%"); materials without one share what
+  the listed ones leave, or count as a minor part (10%) once those make 100%. Materials are matched
+  as whole words and not when negated ("plastic-free", "non-organic").
 - **Ingredients:** `backend/data/additives.json` (red/green flags)
+- **Audit:** `node backend/scripts/score-audit.mjs` scores every product in the bundled Open Food Facts
+  index twice — as a barcode match and as a pack-label read of the same pack — and reports agreement
+  with Open Food Facts' Nutri-Score grades and how often the two reads disagree.
 
 ## Known limitations
 
 - Amazon India only (`/dp/`, `/gp/product/`, and search / category listings)
 - Listing scores read no pack photos: products without a listed barcode, a shared label read or an
   Open Food Facts name match (many small brands) show category or ingredient estimates (≈)
-- Server-side Tesseract misreads many label photos (dark panels, small print); a label read can
-  finish and still find no table
+- Where the server runs Tesseract (under 2 GB of memory, such as Render's free tier), it misreads
+  many label photos (dark panels, small print, bordered tables); a label read can finish and still
+  find no table. PaddleOCR reads most of them
 - DOM selectors may break when Amazon changes layout
 - Incomplete OFF coverage for Indian barcodes
 - Rule-based scores only (no LLM)

@@ -13,6 +13,10 @@ process.on('uncaughtException', (err) => {
   console.error('[EcoHealth] uncaughtException:', err);
 });
 
+// In a container the server is PID 1, which ignores these signals unless it
+// handles them, so every restart would wait out the kill timeout.
+for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => process.exit(0));
+
 class PayloadTooLargeError extends Error {}
 
 /**
@@ -69,7 +73,8 @@ const server = createServer(async (req, res) => {
 
   const url = new URL(req.url || '/', `http://localhost:${PORT}`);
 
-  if (req.method === 'GET' && url.pathname === '/v1/health') {
+  // "/" too: a Hugging Face Space's page shows its app's root.
+  if (req.method === 'GET' && (url.pathname === '/v1/health' || url.pathname === '/')) {
     sendJson(res, 200, {
       status: 'ok',
       ok: true,

@@ -15,7 +15,7 @@
     "build:off-index:fast": "node scripts/build-off-india-index.mjs search"
   },
   "engines": {
-    "node": "20.x"
+    "node": "20.x || 24.x"
   },
   "dependencies": {
     "sharp": "^0.34.5",
@@ -23,6 +23,7 @@
     "zxing-wasm": "^3.1.0"
   },
   "optionalDependencies": {
+    "@gutenye/ocr-node": "^1.4.9",
     "fastify": "^5.2.1"
   }
 }

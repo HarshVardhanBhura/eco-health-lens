@@ -39,3 +39,25 @@ export function cgroupCpuShare(read = (path) => readFileSync(path, 'utf8')) {
     return null;
   }
 }
+
+/**
+ * Bytes of memory the container may use, or null when unlimited/unknown
+ * (Render free tier: 512 MB).
+ * @param {(path: string) => string} [read]
+ */
+export function cgroupMemoryLimit(read = (path) => readFileSync(path, 'utf8')) {
+  try {
+    // cgroup v2: bytes, or "max" when unlimited.
+    const limit = read('/sys/fs/cgroup/memory.max').trim();
+    return limit === 'max' ? null : Number(limit) || null;
+  } catch {
+    /* not cgroup v2 */
+  }
+  try {
+    // cgroup v1 reports "unlimited" as a huge page-aligned number.
+    const limit = Number(read('/sys/fs/cgroup/memory/memory.limit_in_bytes'));
+    return limit > 0 && limit < 2 ** 62 ? limit : null;
+  } catch {
+    return null;
+  }
+}

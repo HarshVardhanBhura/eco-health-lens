@@ -17,6 +17,7 @@ import { extractFromProductImages, fetchImageBuffer } from './imageOcr.js';
 import { ocrLimiter } from './ocrLimiter.js';
 import { OCR_TIME_SCALE } from './ocrTiming.js';
 import { fetchFirstByBarcodes } from './openFoodFacts.js';
+import { paddleOcrWanted } from './paddleOcr.js';
 import { hasCoreNutritionForScore, sanitizeNutritionPer100g } from '../scoring/nutritionParse.js';
 
 const MAX_GALLERY_IMAGES = 10;
@@ -33,6 +34,7 @@ const BUSY_RETRY_MS = 5_000;
  *   source: 'open_food_facts' | 'label_ocr' | 'none',
  *   offCode?: string,
  *   nutrition?: Record<string, number | string>,
+ *   engine?: 'paddle' | 'tesseract' | 'mixed',
  *   ingredientsText?: string,
  *   imageId?: string | null,
  *   imageCount?: number,
@@ -51,9 +53,13 @@ export function galleryImageIds(payload) {
 
 /**
  * Bump when label reading changes, so reads made by the old parser are redone
- * (v2: per-100g values printed like "12.0" were taken for % RDA).
+ * (v2: per-100g values printed like "12.0" were taken for % RDA; v3: fibre rows
+ * were dropped, and ghee / sugar / honey tables were squeezed into snack ranges;
+ * v4: PaddleOCR reads tables Tesseract could not; v5: a PaddleOCR read outranks
+ * the pack barcode's Open Food Facts record, so it is made even when there is one;
+ * v6: a gram unit read as a 9 on every row, and "Sodum", are repaired).
  */
-const LABEL_READ_VERSION = 'v2';
+const LABEL_READ_VERSION = 'v6';
 
 /**
  * @param {string[]} ids
@@ -86,6 +92,7 @@ export function getSharedLabel(payload) {
  *   decodeBarcodes?: typeof decodeTrustedBarcodes,
  *   lookupBarcode?: typeof fetchFirstByBarcodes,
  *   readLabel?: typeof extractFromProductImages,
+ *   labelOutranksOff?: boolean,
  * }} [deps]
  * @returns {Promise<SharedLabel>}
  */
@@ -106,13 +113,23 @@ export async function readGalleryLabel(ids, deps = {}) {
   const images = fetched.filter(Boolean);
   if (!images.length) return { source: 'none', readAt };
 
+  // Where PaddleOCR reads labels, the label is read even when a barcode's
+  // record has the table: the read outranks the record (merge.js), which only
+  // fills the gaps.
+  const labelOutranksOff = deps.labelOutranksOff ?? paddleOcrWanted();
+  /** @type {{ offCode: string, imageId: string } | null} */
+  let packOff = null;
   for (const image of images) {
     const codes = await decodeBarcodes(image.buffer);
     image.hasBarcode = codes.length > 0;
     for (const code of codes) {
+      if (packOff) break;
       const hit = await lookupBarcode([code]);
       if (hit && offHasUsableNutrition(hit.product)) {
-        return { source: 'open_food_facts', offCode: hit.barcode, imageId: image.id, readAt };
+        if (!labelOutranksOff) {
+          return { source: 'open_food_facts', offCode: hit.barcode, imageId: image.id, readAt };
+        }
+        packOff = { offCode: hit.barcode, imageId: image.id };
       }
     }
   }
@@ -132,12 +149,15 @@ export async function readGalleryLabel(ids, deps = {}) {
     return {
       source: 'label_ocr',
       nutrition,
+      engine: read.nutritionEngine || 'tesseract',
+      ...(packOff ? { offCode: packOff.offCode } : {}),
       ingredientsText: String(read.ingredientsText || '').slice(0, 2000),
       imageId: read.bestNutritionImageId ?? null,
       imageCount: read.ocrImageCount ?? images.length,
       readAt,
     };
   }
+  if (packOff) return { source: 'open_food_facts', ...packOff, readAt };
   return { source: 'none', readAt };
 }
 

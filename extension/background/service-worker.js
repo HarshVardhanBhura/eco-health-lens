@@ -5,11 +5,11 @@
 import { getApiBaseUrl, getApiMode, API_BASE_URL_OVERRIDE_KEY } from '../shared/config.js';
 
 /** Product-page analyses (may include pack-label OCR). */
-const CACHE_PREFIX = 'analysis:v85:';
+const CACHE_PREFIX = 'analysis:v90:';
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PRODUCT_ENTRIES = 200;
 /** Listing-card scores (page text only, no OCR). */
-const LISTING_PREFIX = 'listing:v1:';
+const LISTING_PREFIX = 'listing:v4:';
 const LISTING_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const MAX_LISTING_ENTRIES = 400;
 /** Older cache generations, removed on install/update. */

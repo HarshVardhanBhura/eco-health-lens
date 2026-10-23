@@ -227,7 +227,9 @@ export function scoreAdditives(ingredientsText) {
       seenFlagIds.add(red.id);
 
       const severity = red.severity || 'medium';
-      const sevPenalty = severity === 'high' ? 18 : severity === 'medium' ? 10 : 5;
+      // "info": worth showing, but another part of the score already counts it
+      // (palm oil through its saturated fat).
+      const sevPenalty = { high: 18, medium: 10, low: 5, info: 0 }[severity] ?? 5;
       penalty += sevPenalty;
       flags.push({
         name: red.aliases[0].replace(/\b\w/g, (c) => c.toUpperCase()),

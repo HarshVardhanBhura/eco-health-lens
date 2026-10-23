@@ -4,9 +4,14 @@
  */
 export function normalizeOcrText(text) {
   if (!text) return '';
-  return text
+  // The table-wide 9 check runs on the raw rows, before the per-row repairs
+  // below rewrite some of them.
+  return dropGluedGramNines(text)
     .replace(/\r/g, '\n')
     .replace(/k\s*c\s*a\s*l/gi, 'kcal')
+    // "44kcal 4.4%": a glued unit hides the value from the row's number scan,
+    // leaving only the % RDA (PaddleOCR prints energy this way).
+    .replace(/(\d)(kcal|kj)\b/gi, '$1 $2')
     .replace(/Nutrition(?:al)?\s*Inf(?:ormation)?/gi, 'Nutrition Information')
     // Repair common table-row label distortions before value extraction.
     .replace(/\bcar[a-z]{2,10}hydrate\b/gi, 'Carbohydrate')
@@ -41,12 +46,34 @@ export function normalizeOcrText(text) {
     // Restrict the repair to a following three-digit value to avoid changing
     // ordinary words elsewhere on the package.
     .replace(/\b(?:ene|enery|enerqy)\s+(?=\d{3}(?:\.\d+)?\b)/gi, 'Energy ')
+    // Pack OCR misreads of the sodium row ("Sodum", "Sodlum").
+    .replace(/\bsod[l1]?um\b/gi, 'Sodium')
     .replace(/([Ee]nergy)\s+([\d.]+)/g, '$1: $2')
     // Serve-size headers pollute macro parses ("Protein" bleed from "20g").
     .replace(/serve\s*size\s*[:\-]?\s*\d+\s*g\**/gi, ' ')
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/** Rows whose values are grams. */
+const GRAM_ROW_RE = /prote|carbo|sugar|\bfat|fat\b|fib(?:re|er)/i;
+/** A one-decimal value with the "g" after it read as a 9: "6.9g" → "6.99". */
+const GLUED_NINE_RE = /(\d+\.\d)9(?=\s|%|$)/;
+
+/**
+ * OCR reads a gram unit glued to its value as a 9 ("6.9g" → "6.99", PaddleOCR
+ * every row of a Lay's table). When most of a table's gram rows end in that
+ * extra 9, it is the unit: drop it. One such value alone could be real.
+ * @param {string} text
+ */
+function dropGluedGramNines(text) {
+  const lines = text.split('\n');
+  const gramRow = (line) => GRAM_ROW_RE.test(line) && !/\d\s*mg\b/i.test(line);
+  const valued = lines.filter((line) => gramRow(line) && /\d/.test(line));
+  const nines = valued.filter((line) => GLUED_NINE_RE.test(line));
+  if (nines.length < 3 || nines.length < valued.length * 0.6) return text;
+  return lines.map((line) => (gramRow(line) ? line.replace(GLUED_NINE_RE, '$1') : line)).join('\n');
 }
 
 /** Per-100g plausible ranges (reject OCR kcal/GDA values assigned as grams). */
@@ -66,10 +93,42 @@ const PER_100G_LIMITS = {
 };
 
 /**
+ * Physically possible per-100g values. Data that is not a raw OCR guess (Open
+ * Food Facts, reference tables, a label column whose energy matches its macros)
+ * is only held to these: values outside PER_100G_LIMITS are normal for ghee
+ * (~100g fat), sugar (~100g carbs) or a 900 kcal oil.
+ */
+const PHYSICAL_PER_100G_LIMITS = {
+  energy_kcal: { min: 0, max: 900 },
+  protein_g: { min: 0, max: 100 },
+  carbs_g: { min: 0, max: 100 },
+  fat_g: { min: 0, max: 100 },
+  saturated_fat_g: { min: 0, max: 100 },
+  trans_fat_g: { min: 0, max: 100 },
+  sugar_g: { min: 0, max: 100 },
+  added_sugar_g: { min: 0, max: 100 },
+  fiber_g: { min: 0, max: 100 },
+  salt_g: { min: 0, max: 100 },
+  // Pure salt is ~39,000 mg sodium per 100 g.
+  sodium_mg: { min: 0, max: 40000 },
+};
+
+/** Soft drinks / juices are labelled per 100 ml — energy is typically far below snack bands. */
+const PER_100ML_ENERGY = { min: 0, max: 150 };
+
+/**
  * @param {string} key
  * @param {number} value
+ * @param {{ beverage?: boolean, physical?: boolean }} [opts]
  */
-function inRange(key, value) {
+function inRange(key, value, opts = {}) {
+  if (opts.physical) {
+    const lim = PHYSICAL_PER_100G_LIMITS[key];
+    return !lim || (value >= lim.min && value <= lim.max);
+  }
+  if (key === 'energy_kcal' && opts.beverage) {
+    return value >= PER_100ML_ENERGY.min && value <= PER_100ML_ENERGY.max;
+  }
   const lim = PER_100G_LIMITS[key];
   if (!lim) return true;
   return value >= lim.min && value <= lim.max;
@@ -77,18 +136,26 @@ function inRange(key, value) {
 
 /**
  * Drop impossible per-100g values (e.g. 508g carbs from misread kcal).
+ * OCR reads are held to the usual label ranges; `physical` (and a label column
+ * read as printed, `_printedColumn`) allows anything a real food can contain.
  * @param {Record<string, unknown> | null | undefined} nutrition
+ * @param {{ beverage?: boolean, physical?: boolean }} [opts]
  * @returns {Record<string, number | string> | null}
  */
-export function sanitizeNutritionPer100g(nutrition) {
+export function sanitizeNutritionPer100g(nutrition, opts = {}) {
   if (!nutrition) return null;
 
+  const beverage =
+    Boolean(opts.beverage) ||
+    String(nutrition.per || '').toLowerCase().includes('ml');
+  const physical = Boolean(opts.physical || nutrition._printedColumn);
+
   /** @type {Record<string, number | string>} */
-  const out = { per: nutrition.per || '100g' };
+  const out = { per: nutrition.per || (beverage ? '100ml' : '100g') };
   for (const [key, val] of Object.entries(nutrition)) {
     if (key === 'per' || key.startsWith('_')) continue;
     const n = Number(val);
-    if (Number.isNaN(n) || !inRange(key, n)) continue;
+    if (Number.isNaN(n) || !inRange(key, n, { beverage, physical })) continue;
     out[key] = n;
   }
 
@@ -100,8 +167,9 @@ export function sanitizeNutritionPer100g(nutrition) {
     }
   }
 
-  const macroSum =
-    (out.protein_g || 0) + (out.carbs_g || 0) + (out.fat_g || 0) + (out.fiber_g || 0);
+  // Not fibre: Indian labels count it inside carbohydrate (Troovy: 61.1 g carbs
+  // with 8 g fibre), so adding it would discard a real carbohydrate value.
+  const macroSum = (out.protein_g || 0) + (out.carbs_g || 0) + (out.fat_g || 0);
   if (macroSum > 105) {
     // Snack OCR "PROTEIN 55" (meant 5.5) + real carbs/fat exceeds 100g — repair
     // before discarding concentrate-range protein.
@@ -129,8 +197,7 @@ export function sanitizeNutritionPer100g(nutrition) {
     if (f >= 200 && f <= 500 && inRange('fat_g', scaleDroppedDecimal(f, 1))) {
       out.fat_g = scaleDroppedDecimal(f, 1);
     }
-    const macroSum2 =
-      (out.protein_g || 0) + (out.carbs_g || 0) + (out.fat_g || 0) + (out.fiber_g || 0);
+    const macroSum2 = (out.protein_g || 0) + (out.carbs_g || 0) + (out.fat_g || 0);
     if (macroSum2 > 105) {
       for (const gKey of ['protein_g', 'carbs_g', 'fat_g']) {
         const g = out[gKey];
@@ -621,6 +688,8 @@ export function hasDroppedDecimalEvidence(nutrition, text) {
  */
 export function refineEnergyFromLabel(text, nutrition) {
   if (!text?.trim() || !nutrition) return nutrition;
+  // A printed column's energy already matches its macros.
+  if (nutrition._printedColumn) return nutrition;
   if (!hasPackLabelSection(text)) {
     const stripped = { ...nutrition };
     delete stripped.energy_kcal;
@@ -802,6 +871,7 @@ function parseLineBasedNutrition(text) {
     { re: /trans\s*fat|tams\s*[fh]at|tamsfat/i, key: 'trans_fat_g' },
     { re: /total\s*fat|to[tu][ao]?l\s*?fat|toulfat/i, key: 'fat_g' },
     { re: /sodium/i, key: 'sodium_mg' },
+    { re: /dietary\s*fib(?:re|er)|\bfib(?:re|er)\b/i, key: 'fiber_g' },
     { re: /energy/i, key: 'energy_kcal' },
   ];
 
@@ -1338,6 +1408,8 @@ export function extractSaturatedFatRange(text) {
 
 function finalizeParsedNutrition(nutrition, text) {
   if (!nutrition) return null;
+  // Verified against its own energy — the repairs below would only undo it.
+  if (nutrition._printedColumn) return nutrition;
   const hints = extractLineMacroHints(text);
   /** @type {Record<string, unknown>} */
   const merged = { ...nutrition };
@@ -1464,7 +1536,7 @@ function parseDualColumnPer100g(text) {
     [/saturated\s*fat(?:ty acids)?\s*\(?\s*g\s*\)?[^\d]*([\d.]+)/i, 'saturated_fat_g'],
     [/trans\s*fat(?:ty acids)?\s*\(?\s*g\s*\)?[^\d]*([\d.]+)/i, 'trans_fat_g'],
     [/sodium\s*\(?\s*mg\s*\)?[^\d]*([\d.]+)/i, 'sodium_mg'],
-    [/fibre|fiber\s*\(?\s*g\s*\)?[^\d]*([\d.]+)/i, 'fiber_g'],
+    [/fib(?:re|er)\s*\(?\s*g\s*\)?[^\d]*([\d.]+)/i, 'fiber_g'],
   ];
 
   for (const [re, key] of rowPatterns) {
@@ -1557,6 +1629,9 @@ export function assessNutritionCoherence(nutrition) {
  */
 export function isConfidentLabelNutrition(nutrition, labelText = '') {
   if (!hasPackLabelSection(labelText)) return false;
+  // The OCR-band checks below would reject real ghee, oil or sugar tables; a
+  // printed column has already passed a stricter energy check than they make.
+  if (nutrition?._printedColumn) return assessNutritionCoherence(nutrition).valid;
   const n = sanitizeNutritionPer100g(nutrition);
   if (!n) return false;
   if (!assessNutritionCoherence(nutrition).valid) return false;
@@ -1833,6 +1908,184 @@ function parseEnergyAnchorNutrition(text) {
   return { per: '100g', energy_kcal: energy };
 }
 
+/** Rows a printed column is read from, tried in order on each lower-cased line. */
+const PRINTED_ROWS = [
+  { key: 'energy_kcal', re: /^(?:energy|calories)\b/ },
+  { key: 'protein_g', re: /^proteins?\b/ },
+  { key: 'carbs_g', re: /^(?:total\s+)?carbohydrates?\b/ },
+  { key: 'added_sugar_g', re: /^added\s+sugars?\b/ },
+  { key: 'sugar_g', re: /^(?:total\s+)?sugars?\b/ },
+  { key: 'fiber_g', re: /^(?:total\s+)?(?:dietary\s+)?fib(?:re|er)s?\b/ },
+  { key: 'saturated_fat_g', re: /^(?:total\s+)?saturated\s+fat/ },
+  { key: 'trans_fat_g', re: /^trans\s+fat/ },
+  { key: 'fat_g', re: /^(?:total\s+)?fats?\b/ },
+  { key: 'sodium_mg', re: /^sodium\b/ },
+  { key: 'salt_g', re: /^salt\b/ },
+];
+
+/** A row line without its bullet, dash or "of which" lead-in. */
+function stripPrintedRowLead(line) {
+  return line.replace(/^[^a-z]+/, '').replace(/^(?:of\s+)?which\s+/, '');
+}
+
+/**
+ * One printed row's cells in column order: a number (and whether it was written
+ * with a decimal point), or null for an empty ("—") cell. % RDA values are not
+ * cells; "Nil" is a printed zero.
+ * @param {string} rest the row after its label
+ * @returns {Array<{ value: number, decimal: boolean } | null>}
+ */
+function printedRowCells(rest) {
+  const tokens = rest
+    .replace(/\bper\s*100\s*(?:g|gm|ml)\b/g, ' ')
+    .replace(/[({[]\s*(?:\d+(?:\.\d+)?\s*(?:g|gm|ml)|k?cal|kj|g|gm|mg|mcg|µg|ug|ml|[9q0])\s*[)}\]]/g, ' ')
+    .split(/[\s|:]+/)
+    .filter(Boolean);
+  /** @type {Array<{ value: number, decimal: boolean } | null>} */
+  const cells = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.includes('%')) continue;
+    if (/^[-–—]+$/.test(token)) {
+      cells.push(null);
+      continue;
+    }
+    if (token === 'nil') {
+      cells.push({ value: 0, decimal: false });
+      continue;
+    }
+    const m = /^[<≤~]?(\d+(?:[.,]\d+)?)(?:k?cal|kj|gm?|mg|mcg|ml)?$/.exec(token);
+    if (!m) continue;
+    // "9 %": a % RDA value written apart from its sign.
+    if (tokens[i + 1] === '%') {
+      i++;
+      continue;
+    }
+    // "1,050" mg is a thousands separator; "12,5" a decimal comma.
+    const thousands = /,\d{3}$/.test(m[1]);
+    const digits = thousands ? m[1].replace(',', '') : m[1].replace(',', '.');
+    cells.push({ value: Number(digits), decimal: !thousands && /[.,]/.test(m[1]) });
+  }
+  return cells;
+}
+
+/** Rows whose value the energy check vouches for. */
+const ATWATER_ROWS = new Set(['protein_g', 'carbs_g', 'fat_g']);
+
+/**
+ * Which numeric column is per 100 g / 100 ml, from the header lines above the
+ * first row: "Per 100g | Per serve (30g)" → 0, "Per serve (25 g) | Per 100 g"
+ * → 1. Null when no header names a 100 g / 100 ml column. "Serve size 20g" is
+ * a statement, not a column.
+ * @param {string[]} headerLines lower-cased
+ */
+function printedPer100Column(headerLines) {
+  const header = headerLines.join(' ').replace(/\bserv(?:e|ing)\s+size\b[^a-z]*/g, ' ');
+  const m = /\b100\s*(?:g|gm|grams?|ml)\b/.exec(header);
+  if (!m) return null;
+  const before = header.slice(0, m.index);
+  return /\bper\s*serv(?:e|ing)\b|\bserving\b|\(\s*\d+(?:\.\d+)?\s*(?:g|gm|ml)\s*\)/.test(before) ? 1 : 0;
+}
+
+/**
+ * A nutrition table's per-100 g (or 100 ml) column exactly as printed, when it
+ * is clean and consistent with itself: energy within 10% of 4/4/9 kcal per gram
+ * of protein, carbohydrate and fat; sugar within carbohydrate; saturated fat
+ * within fat. Such a column needs none of the OCR repairs, which squeeze values
+ * outside the usual snack ranges into them (ghee's 99.9 g fat, sugar's 99.5 g
+ * carbohydrate, honey's 78 g sugar). Anything less clean (a dash in the column,
+ * a row printed twice, a dropped decimal) returns null and gets the repairs.
+ * @param {string} text normalized OCR text
+ */
+function parsePrintedColumnNutrition(text) {
+  const lines = String(text || '')
+    .split(/\n/)
+    .map((l) => l.trim().toLowerCase());
+  const isRow = (line) => PRINTED_ROWS.some((r) => r.re.test(stripPrintedRowLead(line)));
+  const firstRow = lines.findIndex(isRow);
+  if (firstRow < 0) return null;
+  const headerLines = lines.slice(Math.max(0, firstRow - 4), firstRow);
+  const column = printedPer100Column(headerLines);
+  if (column == null) return null;
+  const beverage = /\b100\s*ml\b/.test(headerLines.join(' '));
+
+  /** @type {Record<string, number>} */
+  const values = {};
+  /** @type {Record<string, boolean>} */
+  const decimal = {};
+  let energyKj = null;
+  let misses = 0;
+  for (const raw of lines.slice(firstRow)) {
+    const line = stripPrintedRowLead(raw);
+    if (/^ingredients?\b/.test(line)) break;
+    const row = PRINTED_ROWS.find((r) => r.re.test(line));
+    if (!row) {
+      // A second "per 100 g" header is a second table (combo packs).
+      if (/\b100\s*(?:g|gm|ml)\b/.test(raw)) return null;
+      if (++misses > 4) break;
+      continue;
+    }
+    misses = 0;
+    const label = row.re.exec(line)[0];
+    const cell = printedRowCells(line.slice(label.length))[column];
+    const key = row.key;
+    let value = cell?.value ?? null;
+    if (key === 'energy_kcal') {
+      const kcal = /kcal/.test(line);
+      const kj = /\bkj\b|\dkj/.test(line);
+      if (kcal && kj) continue;
+      if (kj) {
+        if (energyKj != null || value == null) return null;
+        energyKj = value;
+        continue;
+      }
+    }
+    if (key === 'sodium_mg' && value != null && !/mg/.test(line) && /\(g\)|\d\s*g\b/.test(line)) {
+      value *= 1000;
+    }
+    if (values[key] != null || value == null) return null;
+    values[key] = value;
+    decimal[key] = Boolean(cell?.decimal);
+  }
+  if (values.energy_kcal == null && energyKj != null) {
+    values.energy_kcal = Math.round((energyKj / 4.184) * 10) / 10;
+  }
+
+  const { energy_kcal: e, protein_g: p, carbs_g: c, fat_g: f } = values;
+  if ([e, p, c, f].some((v) => v == null)) return null;
+  for (const [key, v] of Object.entries(values)) {
+    if (!inRange(key, v, { physical: true })) return null;
+  }
+  const fibre = values.fiber_g ?? 0;
+  const atwater = 4 * p + 4 * c + 9 * f;
+  const tolerance = Math.max(15, e * 0.1);
+  // Fibre is either inside the carbohydrate figure or listed beside it, at 2 kcal/g.
+  if (![atwater, atwater + 2 * fibre, atwater - 2 * fibre].some((est) => Math.abs(est - e) <= tolerance)) {
+    return null;
+  }
+  if (values.sugar_g != null && values.sugar_g > c + 0.5) return null;
+  if (values.added_sugar_g != null && values.sugar_g != null && values.added_sugar_g > values.sugar_g + 0.5) {
+    return null;
+  }
+  if (values.saturated_fat_g != null && values.saturated_fat_g > f + 0.15) return null;
+  if (values.trans_fat_g != null && values.trans_fat_g > f + 0.15) return null;
+  if (p + c + f > 101.5) return null;
+  // A dropped decimal point ("Total Sugars 60" for 6.0) or a % RDA value in the
+  // wrong column is a whole number among decimals. Energy vouches for protein,
+  // carbs and fat but nothing vouches for the other rows, so such a table gets
+  // the repairs instead.
+  const grams = Object.keys(values).filter(
+    (k) => k !== 'energy_kcal' && k !== 'sodium_mg' && values[k] !== 0
+  );
+  if (
+    grams.filter((k) => decimal[k]).length >= 2 &&
+    grams.some((k) => !ATWATER_ROWS.has(k) && !decimal[k])
+  ) {
+    return null;
+  }
+  return { per: beverage ? '100ml' : '100g', ...values, _printedColumn: true };
+}
+
 /**
  * Parse nutrition facts text (page, OCR, or labels). Supports Indian FSSAI-style labels.
  * @param {string} text
@@ -1841,6 +2094,9 @@ function parseEnergyAnchorNutrition(text) {
 export function parseNutritionTable(text) {
   if (!text || !text.trim()) return null;
   text = normalizeOcrText(text);
+
+  const printed = parsePrintedColumnNutrition(text);
+  if (printed) return printed;
 
   const singleCol = parseSingleColumnUnitTable(text);
   if (singleCol && nutritionFieldCount(singleCol) >= 4) {
@@ -1898,7 +2154,7 @@ export function parseNutritionTable(text) {
     [/(?<!saturated\s)(?<!total\s)fat[:\s]*([\d.]+)\s*g/i, 'fat_g'],
     [/saturat(?:ed|es)?\s*fat[:\s]*([\d.]+)\s*g/i, 'saturated_fat_g'],
     [/trans\s*fat[:\s]*([\d.]+)\s*g/i, 'trans_fat_g'],
-    [/fibre|fiber[:\s]*([\d.]+)\s*g/i, 'fiber_g'],
+    [/fib(?:re|er)[:\s]*(?:\([^)]*\))?[:\s]*([\d.]+)\s*g/i, 'fiber_g'],
     [/salt[:\s]*([\d.]+)\s*g/i, 'salt_g'],
     [/sodium[:\s]*([\d.]+)\s*mg/i, 'sodium_mg'],
     [/sodium[:\s]*([\d.]+)\s*g/i, 'sodium_g'],
@@ -1941,6 +2197,7 @@ export function parseBestNutritionBlock(text) {
   // overwrite correct row values. Still require core macros — energy + sugar +
   // sat/trans alone (pale Lay's OCR) must not short-circuit before line repair.
   const direct = parseNutritionTable(text);
+  if (direct?._printedColumn) return direct;
   if (
     nutritionFieldCount(direct) >= 6 &&
     direct?.energy_kcal != null &&
