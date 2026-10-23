@@ -2,9 +2,11 @@
  * PaddleOCR (PP-OCRv4 through ONNX Runtime, via @gutenye/ocr-node). It reads
  * pack photos far better than Tesseract: on our label set it got 42 of 45
  * known values against Tesseract's 29 (it reads bordered back-of-pack tables
- * Tesseract never did), in one ~3 s pass instead of dozens. It runs locally,
- * with no network or API, and it is an optional dependency: where it is
- * missing, or the host has too little memory for it, labels stay on Tesseract.
+ * Tesseract never did), in one ~3 s pass instead of dozens. Both counts were
+ * measured with label-parser repairs that are not on this branch yet. It runs
+ * locally, with no network or API, and it is an optional dependency: where it
+ * is missing, or the host has too little memory for it, labels stay on
+ * Tesseract.
  */
 import os from 'os';
 import sharp from 'sharp';

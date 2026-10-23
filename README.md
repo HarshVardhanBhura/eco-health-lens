@@ -111,6 +111,10 @@ pipeline (`extractFromProductImages`, production time limits, one 32-core laptop
 Given unlimited time (dozens of crop / contrast / page-mode passes, ~37 s a photo), Tesseract
 reaches 29 of 45 values on 11 photos.
 
+These counts were measured with label-parser repairs (OCR text fixes in `nutritionParse.js`) that
+are not on this branch yet. Without them, a PaddleOCR read of the Mad Angles label misses sugar and
+fat, and one of the wheat gluten label misses energy.
+
 PaddleOCR reads bordered back-of-pack tables Tesseract never did (Lay's Magic Masala, Troovy).
 Tesseract stays as the fallback: where PaddleOCR is not installed or the host has too little
 memory, and for a photo whose PaddleOCR text looks like a nutrition table that is not yet complete.
