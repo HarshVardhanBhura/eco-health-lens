@@ -1908,17 +1908,20 @@ function parseEnergyAnchorNutrition(text) {
   return { per: '100g', energy_kcal: energy };
 }
 
-/** Rows a printed column is read from, tried in order on each lower-cased line. */
+/**
+ * Rows a printed column is read from, tried in order on each lower-cased line.
+ * OCR often runs a label's words together ("TransFat(g)", "DietaryFibre(g)").
+ */
 const PRINTED_ROWS = [
   { key: 'energy_kcal', re: /^(?:energy|calories)\b/ },
   { key: 'protein_g', re: /^proteins?\b/ },
-  { key: 'carbs_g', re: /^(?:total\s+)?carbohydrates?\b/ },
-  { key: 'added_sugar_g', re: /^added\s+sugars?\b/ },
-  { key: 'sugar_g', re: /^(?:total\s+)?sugars?\b/ },
-  { key: 'fiber_g', re: /^(?:total\s+)?(?:dietary\s+)?fib(?:re|er)s?\b/ },
-  { key: 'saturated_fat_g', re: /^(?:total\s+)?saturated\s+fat/ },
-  { key: 'trans_fat_g', re: /^trans\s+fat/ },
-  { key: 'fat_g', re: /^(?:total\s+)?fats?\b/ },
+  { key: 'carbs_g', re: /^(?:total\s*)?carbohydrates?\b/ },
+  { key: 'added_sugar_g', re: /^added\s*sugars?\b/ },
+  { key: 'sugar_g', re: /^(?:total\s*)?sugars?\b/ },
+  { key: 'fiber_g', re: /^(?:total\s*)?(?:dietary\s*)?fib(?:re|er)s?\b/ },
+  { key: 'saturated_fat_g', re: /^(?:total\s*)?saturated\s*fat/ },
+  { key: 'trans_fat_g', re: /^trans\s*fat/ },
+  { key: 'fat_g', re: /^(?:total\s*)?fats?\b/ },
   { key: 'sodium_mg', re: /^sodium\b/ },
   { key: 'salt_g', re: /^salt\b/ },
 ];
@@ -1972,6 +1975,10 @@ function printedRowCells(rest) {
 /** Rows whose value the energy check vouches for. */
 const ATWATER_ROWS = new Set(['protein_g', 'carbs_g', 'fat_g']);
 
+/** A per-serving column's header: "per serve", "serving", "(30 g)". */
+const SERVING_COLUMN = /\bper\s*serv(?:e|ing)\b|\bserving\b|\(\s*\d+(?:\.\d+)?\s*(?:g|gm|ml)\s*\)/;
+const PER_100_COLUMN = /\b100\s*(?:g|gm|grams?|ml)\b/;
+
 /**
  * Which numeric column is per 100 g / 100 ml, from the header lines above the
  * first row: "Per 100g | Per serve (30g)" → 0, "Per serve (25 g) | Per 100 g"
@@ -1980,11 +1987,21 @@ const ATWATER_ROWS = new Set(['protein_g', 'carbs_g', 'fat_g']);
  * @param {string[]} headerLines lower-cased
  */
 function printedPer100Column(headerLines) {
-  const header = headerLines.join(' ').replace(/\bserv(?:e|ing)\s+size\b[^a-z]*/g, ' ');
-  const m = /\b100\s*(?:g|gm|grams?|ml)\b/.exec(header);
+  const lines = headerLines.map((l) => l.replace(/\bserv(?:e|ing)\s+size\b[^a-z]*/g, ' '));
+  // The line naming the 100 g column settles it when it names the serving
+  // column after it: "Nutrient 100g 35g" under a "Nutrition Information 35g
+  // (per serve)" title is 100g first.
+  const line = lines.find((l) => PER_100_COLUMN.test(l));
+  if (line) {
+    const m = PER_100_COLUMN.exec(line);
+    const after = line.slice(m.index + m[0].length);
+    const servingAfter = SERVING_COLUMN.test(after) || /\b\d+(?:\.\d+)?\s*(?:g|gm|ml)\b/.test(after);
+    if (servingAfter && !SERVING_COLUMN.test(line.slice(0, m.index))) return 0;
+  }
+  const header = lines.join(' ');
+  const m = PER_100_COLUMN.exec(header);
   if (!m) return null;
-  const before = header.slice(0, m.index);
-  return /\bper\s*serv(?:e|ing)\b|\bserving\b|\(\s*\d+(?:\.\d+)?\s*(?:g|gm|ml)\s*\)/.test(before) ? 1 : 0;
+  return SERVING_COLUMN.test(header.slice(0, m.index)) ? 1 : 0;
 }
 
 /**

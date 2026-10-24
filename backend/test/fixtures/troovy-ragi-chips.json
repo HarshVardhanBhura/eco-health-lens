@@ -47,6 +47,56 @@
           0.5
         ]
       }
+    },
+    {
+      "label": "PaddleOCR pass: \"TransFat(g)\" and \"DietaryFibre(g)\" run together, and the \"35g (per serve)\" title above \"Nutrient 100g 35g\" does not make 35g the first column",
+      "text": "NutritionInformation 35g(per serve)\nNutrient 100g 35g %RDAAdult %RDA7-9yr\nEnergy(kcal) 495.1 173.3 9% 10%\nProtein(g) 12.0 4.2 8% 18%\nCarbohydrates(g) 61.1 21.4 16%\nTotal Sugars(g) 2.0 0.7\nAdded Sugars(g) 1.1 0.4 1% 1%\nDietaryFibre（g) 8.0 2.8 9% 11%\nTotal Fat(g) 25.1 8.8 13% 29%\nSaturated Fat(g) 6.3 2.2 10% 10% etoovy\n0.0 0% 0% THE GOOO\nTransFat(g) 0.0 RAGI CHIPS\nSodium(mg) 598.0 urod Dor 209.3 10% 10% Masala Punch\nHIGH PROTEIN SNACK-\nALLGOOD\nINGREDIENTS\n8%PALMOL\n0%PRESERVATIWES\n0%SYNTHETIAGDTINES",
+      "parsers": [
+        "table",
+        "best"
+      ],
+      "expected": {
+        "energy_kcal": [
+          495.1,
+          0.1
+        ],
+        "protein_g": [
+          12,
+          0.05
+        ],
+        "carbs_g": [
+          61.1,
+          0.05
+        ],
+        "sugar_g": [
+          2,
+          0.05
+        ],
+        "added_sugar_g": [
+          1.1,
+          0.05
+        ],
+        "fat_g": [
+          25.1,
+          0.05
+        ],
+        "saturated_fat_g": [
+          6.3,
+          0.05
+        ],
+        "fiber_g": [
+          8,
+          0.05
+        ],
+        "sodium_mg": [
+          598,
+          0.5
+        ],
+        "trans_fat_g": [
+          0,
+          0.05
+        ]
+      }
     }
   ]
 }
