@@ -1,0 +1,37 @@
+{
+  "name": "Soft-drink Nutrition Facts panel (per 100ml beverage OCR)",
+  "asin": "B004ZXK6FC",
+  "url": "https://www.amazon.in/Coca-Cola-750ml/dp/B004ZXK6FC",
+  "category": "Grocery & Gourmet Foods > Beverages > Soft Drinks > Cola",
+  "title": "Cola Soft Drink, 750ml",
+  "note": "Exercises beverage-label parsing: ml serve size must not become energy, low kcal/100ml must be kept, sodium mg dropped-decimal repair, trailing g→9 on sugar. Logic is generic for any per-100ml soft-drink panel.",
+  "ocrSamples": [
+    {
+      "label": "red Nutrition Facts slide OCR (serve=200ml, Energy 44 kcal, Fat Og, Sodium 85mg)",
+      "text": "Nutrition Facts\nServing=200ml : 3.8 servings in this |\nPer %RD.\n100ml Per Se\nEnergy: 44 kcal 4.49\nCarbohydrate 10.9g --\n-Total Sugars 10.69 -\n-Added Sugars 10.69 42.4\nTotal Fat Og 0%\n| Protein Og =\nSodium 85mg 0.9?\n| *Based on 2000 kcal diet\n0 carbonated Water. is a registered trademark of The\n",
+      "expected": {
+        "energy_kcal": [44, 2],
+        "carbs_g": [10.9, 0.2],
+        "sugar_g": [10.6, 0.15],
+        "fat_g": [0, 0.1],
+        "sodium_mg": [8.5, 0.5]
+      }
+    }
+  ],
+  "expectedHealthCategory": {
+    "id": "soft_drinks",
+    "estimated": true,
+    "insufficientData": false,
+    "total": { "min": 30, "max": 48 }
+  },
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/81ml3RLgXhL._SL1500_.jpg"
+  },
+  "liveExpected": {
+    "nutrition": {
+      "energy_kcal": [44, 5],
+      "sugar_g": [10.6, 0.5],
+      "fat_g": [0, 0.5]
+    }
+  }
+}

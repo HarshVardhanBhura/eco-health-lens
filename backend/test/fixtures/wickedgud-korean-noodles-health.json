@@ -1,0 +1,41 @@
+{
+  "name": "WickedGud Korean Instant Noodles Fiery (red brand nutrition panel)",
+  "asin": "B0FLQFJY8R",
+  "url": "https://www.amazon.in/WickedGud-Korean-Instant-Noodles-Fiery/dp/B0FLQFJY8R",
+  "category": "Grocery & Gourmet Foods > Pasta & Noodles > Instant Noodles",
+  "title": "WickedGud Korean Instant Noodles | Fiery 2X Spicy | Whole Wheat | No Palm Oil | 67 g Each",
+  "ingredientsText": "",
+  "expectedHealthCategory": {
+    "id": "instant_noodles",
+    "estimated": true,
+    "insufficientData": false,
+    "total": { "min": 20, "max": 70 }
+  },
+  "ocrSamples": [
+    {
+      "label": "white-on-red brand panel OCR with dropped two-decimal columns (470.47→47047)",
+      "text": "itioNal INfORMAtION*\nsize 67g. | serving per pack.\nPer uy RDA\n100 serve per\n67q serve\nkcal) 47047 31522 1576\n9) 312 6\ndrates (g) 067272 4437\nugars (g) 0 0\nSugars (g) 0 0\n| Fiber (g) 8.08 54l\n(g) 1879 1259 18/9\ned Fat (g) 504 338 1535\nat (g) 0 U 0\nrol {mg) 0 0\nmg) 122332 81962 4098\namate values when packed)\nInstant Noodles: Whole Wheat Flour (Atta), Refined Rice Bran Oil\nSeasoning Mix: Salt, Hydrolyzed Vegetable Protein, Sugar\n",
+      "expected": {
+        "energy_kcal": [470.47, 1],
+        "carbs_g": [66.5, 6],
+        "fat_g": [18.8, 0.3],
+        "sugar_g": [0, 0.1],
+        "saturated_fat_g": [5, 0.2],
+        "sodium_mg": [1223, 5],
+        "fiber_g": [8.08, 0.2]
+      }
+    },
+    {
+      "label": "back-of-pack top-left table OCR (MEneroy/Mofalfal digit slips)",
+      "text": "INSTANT NOODLES WITH SEASONING\nNutrition Information\nServing size 67g. 1 serving per pack.\nMEneroy (kc) 41047 31522 1576\nProtein (g) 912\nfartohydrates (g) 66.22 4\nSTodal Sugars (g) 0\nAdded Sugars (g) 0\nBilary Fiber (g) 8.08\nMofalfal (o) 879 259 1879\nWoluated fal (gf) S04 338 B35\ndum (mg) 12332 81962 4098\n",
+      "expected": {
+        "energy_kcal": [470, 5],
+        "protein_g": [9.1, 0.2],
+        "carbs_g": [66.22, 0.5],
+        "fat_g": [18.8, 0.3],
+        "sugar_g": [0, 0.1],
+        "sodium_mg": [1233, 5]
+      }
+    }
+  ]
+}

@@ -15,6 +15,12 @@ export const DEVELOPMENT_API_BASE_URL = 'http://localhost:3000';
  */
 export const FORCE_PRODUCTION = false;
 
+/**
+ * Read pack labels on this device (PaddleOCR on WebGPU, ocr/) where the GPU can,
+ * instead of on the server. False sends every label to the server, as before.
+ */
+export const ON_DEVICE_OCR = true;
+
 const STORAGE_KEY = 'apiBaseUrlOverride';
 
 /**

@@ -1,0 +1,14 @@
+{
+  "name": "EF ECOFLOW Portable Power Station (category eco fallback)",
+  "asin": "B0G9T8HNXR",
+  "url": "https://www.amazon.in/EF-ECOFLOW-Portable-Power-Station/dp/B0G9T8HNXR",
+  "category": "Electronics > Portable Power Stations",
+  "title": "EF ECOFLOW Portable Power Station",
+  "materialsText": "",
+  "expectedEco": {
+    "estimated": true,
+    "insufficientData": false,
+    "categoryId": "electronics_battery",
+    "total": { "min": 35, "max": 49 }
+  }
+}

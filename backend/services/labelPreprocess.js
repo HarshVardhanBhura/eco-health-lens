@@ -181,6 +181,26 @@ export async function extractLabelRegionBuffers(input, options = {}) {
   /** @type {Buffer[]} */
   const regions = [input];
 
+  // Left column first: some Indian packs (WickedGud noodles, etc.) put the
+  // nutrition grid top-left while right-side crops only catch cooking/legal copy.
+  const leftW = Math.floor(w * 0.48);
+  if (leftW >= 280) {
+    regions.push(
+      await sharp(input)
+        .extract({ left: 0, top: 0, width: leftW, height: h })
+        .toBuffer()
+    );
+  }
+  const tlW = Math.floor(w * 0.46);
+  const tlH = Math.floor(h * 0.48);
+  if (tlW >= 260 && tlH >= 260) {
+    regions.push(
+      await sharp(input)
+        .extract({ left: Math.floor(w * 0.02), top: Math.floor(h * 0.06), width: tlW, height: tlH })
+        .toBuffer()
+    );
+  }
+
   const rightX = Math.floor(w * 0.38);
   const rightW = w - rightX;
   if (rightW >= 280) {
@@ -268,5 +288,59 @@ export async function extractLabelRegionBuffers(input, options = {}) {
     );
   }
 
+  // Marketing nutrition slides (Lay's etc.): white table on the right half of
+  // a lifestyle composite. Full-frame OCR often keeps Energy but drops the
+  // Per 100g digit column for carbs/fat. Tuned crop (not flush to the edge)
+  // matches the table bounds; broader right halves lose row alignment in PSM4.
+  const mktLeft = Math.floor(w * 0.48);
+  const mktTop = Math.floor(h * 0.12);
+  const mktW = Math.floor(w * 0.48);
+  const mktH = Math.floor(h * 0.62);
+  if (mktW >= 320 && mktH >= 320) {
+    regions.push(
+      await sharp(input)
+        .extract({ left: mktLeft, top: mktTop, width: mktW, height: mktH })
+        .toBuffer()
+    );
+  }
+
+  // Jar / bottle back labels: Nutrition Facts panel sits mid-frame (peach /
+  // white block) while left/right crops catch marketing copy or ingredients.
+  const jarLeft = Math.floor(w * 0.28);
+  const jarTop = Math.floor(h * 0.18);
+  const jarW = Math.floor(w * 0.42);
+  const jarH = Math.floor(h * 0.55);
+  if (jarW >= 300 && jarH >= 320) {
+    regions.push(
+      await sharp(input)
+        .extract({ left: jarLeft, top: jarTop, width: jarW, height: jarH })
+        .toBuffer()
+    );
+  }
+
   return regions;
+}
+
+/**
+ * Top-left FSSAI table crop — some packs (WickedGud noodles) place nutrition
+ * here while right-side crops only catch cooking instructions / legal copy.
+ * @param {Buffer} input
+ * @returns {Promise<Buffer | null>}
+ */
+export async function extractTopLeftNutritionCrop(input) {
+  if (!input?.length) return null;
+  try {
+    const meta = await sharp(input).metadata();
+    const w = meta.width || 0;
+    const h = meta.height || 0;
+    if (w < 400 || h < 400) return null;
+    const left = Math.floor(w * 0.02);
+    const top = Math.floor(h * 0.06);
+    const width = Math.floor(w * 0.46);
+    const height = Math.floor(h * 0.48);
+    if (width < 260 || height < 260) return null;
+    return sharp(input).extract({ left, top, width, height }).jpeg({ quality: 95 }).toBuffer();
+  } catch {
+    return null;
+  }
 }

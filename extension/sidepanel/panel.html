@@ -5,9 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>EcoHealth Lens</title>
   <link rel="stylesheet" href="panel.css" />
+  <link rel="stylesheet" href="feedback.css" />
 </head>
 <body>
   <header class="panel-header">
+    <button type="button" id="back-to-compare" class="back-btn hidden">← All products on this page</button>
     <div class="panel-header-row">
       <h1 id="product-title">EcoHealth Lens</h1>
       <button
@@ -21,9 +23,14 @@
       </button>
     </div>
     <p id="confidence" class="confidence">—</p>
+    <button type="button" id="open-product" class="back-btn hidden">Open product page — reads the pack label →</button>
   </header>
 
   <main id="panel-main">
+    <section id="compare-section" class="compare-section hidden" aria-label="Products on this page, best score first">
+      <p id="compare-note" class="compare-note"></p>
+      <div id="compare-groups"></div>
+    </section>
     <section id="loading" class="state-block">Loading analysis…</section>
     <section id="error" class="state-block hidden"></section>
     <section id="low-confidence" class="state-block hidden warning"></section>
@@ -97,10 +104,43 @@
         <option value="production">Production — Render</option>
       </select>
     </div>
+    <button type="button" id="feedback-open" class="feedback-open" aria-expanded="false" aria-controls="feedback-section">
+      Send feedback
+    </button>
+    <section id="feedback-section" class="feedback-section hidden" aria-label="Send feedback">
+      <form id="feedback-form" novalidate>
+        <label for="feedback-kind">What is it about?</label>
+        <select id="feedback-kind">
+          <option value="wrong_score">A score looks wrong</option>
+          <option value="wrong_nutrition">Nutrition values are wrong</option>
+          <option value="bug">Something isn't working</option>
+          <option value="idea">An idea or suggestion</option>
+          <option value="other">Something else</option>
+        </select>
+        <label for="feedback-message">Your feedback</label>
+        <textarea
+          id="feedback-message"
+          rows="5"
+          maxlength="2000"
+          placeholder="What did you expect, and what did you see?"
+        ></textarea>
+        <p class="feedback-hint"><span id="feedback-count">0</span>/2000 · Please don't include personal details.</p>
+        <label id="feedback-product-row" class="feedback-product hidden">
+          <input type="checkbox" id="feedback-include-product" checked />
+          <span>Include <span id="feedback-product-name">this product</span> and its scores</span>
+        </label>
+        <div class="feedback-actions">
+          <button type="submit" id="feedback-send" class="feedback-send">Send</button>
+          <button type="button" id="feedback-cancel">Cancel</button>
+        </div>
+        <p id="feedback-status" class="feedback-status" role="status" aria-live="polite"></p>
+      </form>
+    </section>
     <p id="disclaimer">Informational only — not medical or environmental certification.</p>
     <p id="sources" class="sources"></p>
   </footer>
 
   <script type="module" src="panel.js"></script>
+  <script type="module" src="feedback.js"></script>
 </body>
 </html>

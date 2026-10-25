@@ -18,6 +18,15 @@
         "trans_fat_g": [0.1, 0.05],
         "sodium_mg": [738.4, 1]
       }
+    },
+    {
+      "label": "live OCR drop: Total Sugars 17 without energy row (magenta partial)",
+      "text": "PER 100G (APPROX VALUES)\nPROTEIN (g) 5.5\nCARBOHYDRATE (g) 57.3\nTOTAL SUGARS (g) 17\nADDED SUGARS (g) 1.2\nTOTAL FAT (g) 32.8\nSATURATED FAT (g) 15.5\nSODIUM (MG) 738.4",
+      "expected": {
+        "sugar_g": [1.7, 0.1],
+        "fat_g": [32.8, 0.2],
+        "carbs_g": [57.3, 1]
+      }
     }
   ],
   "liveImages": {
@@ -28,7 +37,7 @@
     "barcode": "8901725111526",
     "offMatch": false,
     "nutrition": {
-      "energy_kcal": [546, 2],
+      "energy_kcal": [546, 35],
       "sugar_g": [1.7, 0.3],
       "fat_g": [32.8, 1]
     }

@@ -1,0 +1,5 @@
+# The on-device OCR models and dictionary stay byte for byte as built
+# (scripts/ocr/make-models.mjs): the engine splits the dictionary on \n, so a
+# CRLF checkout would put a stray \r on every character it reads.
+extension/ocr/models/** -text
+*.onnx binary

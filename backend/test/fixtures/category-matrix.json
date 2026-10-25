@@ -1,0 +1,227 @@
+{
+  "name": "Category coverage matrix (real Amazon.in listings)",
+  "note": "One listing per product class the scorers must handle. Non-food entries assert the eco path (real material composition vs. category estimate); grocery entries assert the category-health estimate used when a pack has no readable label.",
+  "products": [
+    {
+      "name": "boAt Type C A325 cable (cables/accessories estimate)",
+      "asin": "B08WRBG3XW",
+      "url": "https://www.amazon.in/dp/B08WRBG3XW",
+      "category": "Computers & Accessories > Cables & Accessories > USB Cables",
+      "title": "boAt Type C A325/A320 Tangle-Free, Sturdy Type C Cable, Usb Cable with 3A Rapid Charging & 480 Mbps Data Transmission Speed, Compatible With Smartphones & Tablets 1.5Meter (Black)",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "cables_accessories",
+        "total": { "min": 37, "max": 43 }
+      }
+    },
+    {
+      "name": "MILTON Vintage plastic storage jars (plastic composition)",
+      "asin": "B0C7H2QRW1",
+      "url": "https://www.amazon.in/dp/B0C7H2QRW1",
+      "category": "Home & Kitchen > Kitchen Storage & Containers > Storage Jars",
+      "title": "MILTON Vintage Plastic Storage Jar and Container Set, Airtight & BPA Free Containers for Kitchen Storage, Multipurpose Transparent Jar, 1000 ML Each, Set of 2",
+      "materialsText": "Material: Plastic",
+      "expectedEco": {
+        "estimated": false,
+        "insufficientData": false,
+        "total": { "min": 27, "max": 33 }
+      }
+    },
+    {
+      "name": "Amazon Symbol men's cotton t-shirt (100% cotton composition)",
+      "asin": "B073X4WZCW",
+      "url": "https://www.amazon.in/dp/B073X4WZCW",
+      "category": "Clothing & Accessories > Men > T-Shirts & Polos",
+      "title": "Amazon Brand - Symbol Men's Cotton T-Shirt | Round Neck | Half Sleeve | Plain - Regular Fit",
+      "materialsText": "Fabric type: 100% Cotton",
+      "expectedEco": {
+        "estimated": false,
+        "insufficientData": false,
+        "total": { "min": 75, "max": 81 }
+      }
+    },
+    {
+      "name": "Campus Jive running shoes (apparel/footwear estimate)",
+      "asin": "B0F6KB5V3G",
+      "url": "https://www.amazon.in/dp/B0F6KB5V3G",
+      "category": "Shoes & Handbags > Men's Shoes > Running Shoes",
+      "title": "Campus Men Jive Running Shoes",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "textiles_apparel",
+        "total": { "min": 49, "max": 55 }
+      }
+    },
+    {
+      "name": "Solimo Korngold sheesham coffee table (wood composition from title)",
+      "asin": "B09YYY4125",
+      "url": "https://www.amazon.in/dp/B09YYY4125",
+      "category": "Home & Kitchen > Furniture > Living Room Furniture > Coffee Tables",
+      "title": "Amazon Brand - Solimo Korngold Solid Sheesham Wood Coffee Table with 2 Drawers (Honey Finish)",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": false,
+        "insufficientData": false,
+        "total": { "min": 85, "max": 91 }
+      }
+    },
+    {
+      "name": "Boldfit EVA yoga mat (sports/outdoors estimate)",
+      "asin": "B09XF9FZWS",
+      "url": "https://www.amazon.in/dp/B09XF9FZWS",
+      "category": "Sports, Fitness & Outdoors > Yoga > Mats",
+      "title": "Boldfit EVA Yoga Mats For Women Yoga Mat For Men Exercise Mat For Home Workout Gym Anti Slip 4mm Workout Mats - Grey",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "sports_outdoors",
+        "total": { "min": 43, "max": 49 }
+      }
+    },
+    {
+      "name": "Mamaearth Onion Shampoo 250ml (beauty/personal care estimate)",
+      "asin": "B07WHJ5X6Q",
+      "url": "https://www.amazon.in/dp/B07WHJ5X6Q",
+      "category": "Beauty > Hair Care > Shampoos & Conditioners",
+      "title": "Mamaearth Onion Shampoo for Hair Growth and Hair Fall Control with Onion and Plant Keratin | For Men & Women | 250ml",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "beauty_personal_care",
+        "total": { "min": 41, "max": 47 }
+      }
+    },
+    {
+      "name": "Bosch Clear Advantage wiper blade (automotive estimate)",
+      "asin": "B01H078ACA",
+      "url": "https://www.amazon.in/dp/B01H078ACA",
+      "category": "Car & Motorbike > Car Accessories & Parts > Windscreen Wipers & Parts",
+      "title": "Bosch Wiper Blade 3397016581KTS CLEAR Advantage, Single, 21 Inch, Driver Side, Comes with Easy to Install Quick-clip Adapter",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "automotive_industrial",
+        "total": { "min": 37, "max": 43 }
+      }
+    },
+    {
+      "name": "Funskool DC Super Heroes jigsaw puzzle (toys estimate)",
+      "asin": "B09NGB9HVV",
+      "url": "https://www.amazon.in/dp/B09NGB9HVV",
+      "category": "Toys & Games > Puzzles > Jigsaw Puzzles",
+      "title": "Funskool India Ltd. - Dc Super Heroes, Educational, 103 Pieces, Circular Puzzle, for 3 Year Old Kids and Above, Toy",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "toys_misc",
+        "total": { "min": 39, "max": 45 }
+      }
+    },
+    {
+      "name": "Ajanta 16-inch wall clock (catch-all: no rule matches)",
+      "asin": "B0DTV2586N",
+      "url": "https://www.amazon.in/dp/B0DTV2586N",
+      "category": "Home & Kitchen > Home Décor > Clocks > Wall Clocks",
+      "title": "Ajanta Wall Clock for Home and Offices Silent Sweep Movement 16 Inches Analog Wall Clock White",
+      "materialsText": "",
+      "expectedEco": {
+        "estimated": true,
+        "insufficientData": false,
+        "categoryId": "unknown_non_food",
+        "total": { "min": 45, "max": 51 }
+      }
+    },
+    {
+      "name": "Britannia Good Day Butter Cookies 150g (biscuit macros estimate)",
+      "asin": "B08TK12VRM",
+      "url": "https://www.amazon.in/dp/B08TK12VRM",
+      "category": "Grocery & Gourmet Foods > Snack Foods > Biscuits & Cookies",
+      "title": "Britannia Good Day Butter Cookies Pouch, 150 g",
+      "ingredientsText": "",
+      "expectedHealthCategory": {
+        "id": "biscuits_cookies",
+        "estimated": true,
+        "insufficientData": false,
+        "total": { "min": 26, "max": 38 }
+      }
+    },
+    {
+      "name": "Cadbury Dairy Milk 165g (chocolate macros estimate)",
+      "asin": "B00PQ7EKCG",
+      "url": "https://www.amazon.in/dp/B00PQ7EKCG",
+      "category": "Grocery & Gourmet Foods > Chocolates > Chocolate Bars",
+      "title": "Cadbury Dairy Milk Chocolate, 165 g",
+      "ingredientsText": "",
+      "expectedHealthCategory": {
+        "id": "chocolate_confectionery",
+        "estimated": true,
+        "insufficientData": false,
+        "total": { "min": 21, "max": 33 }
+      }
+    },
+    {
+      "name": "Coca-Cola 750ml (soft drink macros estimate)",
+      "asin": "B004ZXK6FC",
+      "url": "https://www.amazon.in/dp/B004ZXK6FC",
+      "category": "Grocery & Gourmet Foods > Beverages > Cola & Soft Drinks",
+      "title": "Coca-Cola, 750ml",
+      "ingredientsText": "",
+      "expectedHealthCategory": {
+        "id": "soft_drinks",
+        "estimated": true,
+        "insufficientData": false,
+        "total": { "min": 27, "max": 39 }
+      }
+    },
+    {
+      "name": "Kellogg's Corn Flakes 875g (breakfast cereal macros estimate)",
+      "asin": "B00TZIHC6I",
+      "url": "https://www.amazon.in/dp/B00TZIHC6I",
+      "category": "Grocery & Gourmet Foods > Breakfast Cereals & Bars > Breakfast Cereals",
+      "title": "Kellogg's Corn Flakes Original | Power of 5: Energy, Protein, Iron, Vitamins B1, B2, B3 & C | Corn Flakes, Breakfast Cereal | 875g",
+      "ingredientsText": "",
+      "expectedHealthCategory": {
+        "id": "breakfast_cereal",
+        "estimated": true,
+        "insufficientData": false,
+        "total": { "min": 35, "max": 47 }
+      }
+    },
+    {
+      "name": "Haldiram's Aloo Bhujia 400g (namkeen macros estimate)",
+      "asin": "B00G7SCPG6",
+      "url": "https://www.amazon.in/dp/B00G7SCPG6",
+      "category": "Grocery & Gourmet Foods > Snack Foods > Indian Snacks > Namkeen",
+      "title": "Haldiram's Namkeen - Aloo Bhujia, 400/420 G (may vary)",
+      "ingredientsText": "",
+      "expectedHealthCategory": {
+        "id": "chips_namkeen",
+        "estimated": true,
+        "insufficientData": false,
+        "total": { "min": 26, "max": 38 }
+      }
+    },
+    {
+      "name": "Amul Sundae Falooda ice cream tub 1L (ice cream macros estimate)",
+      "asin": "B0CYQG4JKG",
+      "url": "https://www.amazon.in/dp/B0CYQG4JKG",
+      "category": "Grocery & Gourmet Foods > Frozen Foods > Ice Cream & Novelties > Ice Cream",
+      "title": "Amul Ice Cream Tub Sundae Falooda, 1 L",
+      "ingredientsText": "",
+      "expectedHealthCategory": {
+        "id": "ice_cream",
+        "estimated": true,
+        "insufficientData": false,
+        "total": { "min": 35, "max": 47 }
+      }
+    }
+  ]
+}

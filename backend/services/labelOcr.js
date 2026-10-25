@@ -34,8 +34,14 @@ function overDeadline(deadline) {
  * @param {number | null} [deadline]
  */
 export async function recognizeRaced(worker, buffer, deadline = null) {
+  // Memoized passes (see ocrMemo.js) come back at once, without Tesseract.
+  const memoized = worker.lookup?.(buffer);
+  if (memoized) return memoized;
   const remaining = deadline != null ? deadline - Date.now() : null;
   if (remaining != null && remaining <= 0) throw new OcrTimeoutError('ocr-budget');
+  // A lazily created engine starts on the first miss; do that before the timer
+  // so its start-up time isn't charged to this pass.
+  await worker.ready?.();
   if (remaining == null) return worker.recognize(buffer);
   let timer;
   try {
@@ -257,6 +263,30 @@ function haveCompleteRead(candidates) {
     const support = candidateSupport(c, candidates);
     if (support < 1 && !((c.fields || 0) >= 7 && (c.rowEvidence || 0) >= 6)) return false;
     const n = c.nutrition || {};
+    const text = c.text || '';
+    // Sugar row visible but unread ("Of Which Sugar (g) Wi") — keep scanning;
+    // soft/invert passes often recover the digit the first pass dropped.
+    if (
+      n.sugar_g == null &&
+      /(?:of\s*which\s*sugars?|total\s*sugars?)/i.test(text)
+    ) {
+      return false;
+    }
+    // Nutrition Facts rows named but digitless (jar labels / pale slides).
+    if (
+      /carbohydrates?\s*\(?\s*g/i.test(text) &&
+      (n.carbs_g == null || Number(n.carbs_g) < 5) &&
+      !/carb[^\n]{0,48}\d/i.test(text)
+    ) {
+      return false;
+    }
+    if (
+      /\bprotein\s*\(?\s*g/i.test(text) &&
+      n.protein_g == null &&
+      !/protein[^\n]{0,48}\d/i.test(text)
+    ) {
+      return false;
+    }
     // High fat without high protein on a low-carb label is usually a g→9 /
     // column-bleed false complete read of a protein-concentrate table.
     if (
@@ -275,7 +305,6 @@ function haveCompleteRead(candidates) {
       if (!(p >= 4 && p <= 15 && carbs >= 40 && carbs <= 70 && fat >= 22 && fat <= 40)) {
         return false;
       }
-      const text = c.text || '';
       // Carb column must be present; fat may be energy-inferred when faint.
       if (!/carb[^\n]{0,48}\d/i.test(text)) {
         return false;
@@ -283,6 +312,28 @@ function haveCompleteRead(candidates) {
     }
     return true;
   });
+}
+
+/**
+ * Prefer snack/marketing reads that actually kept carb/fat digit columns over
+ * sparse name-only tables whose parser invented macros from sugar/%RDA bleed.
+ */
+function snackTableQuality(c) {
+  const n = c?.nutrition || {};
+  const text = c?.text || '';
+  const e = Number(n.energy_kcal);
+  if (!(e >= 480 && e <= 600)) return 0;
+  let q = 0;
+  const carbs = Number(n.carbs_g);
+  const fat = Number(n.fat_g);
+  const protein = Number(n.protein_g);
+  if (/carb[^\n]{0,48}\d/i.test(text) && carbs >= 40 && carbs <= 70) q += 4;
+  if (/(?:total\s*)?fat[^\n]{0,48}\d/i.test(text) && fat >= 22 && fat <= 40) q += 3;
+  if (protein >= 4 && protein <= 15) q += 1;
+  if (n.sugar_g != null && Number(n.sugar_g) >= 0.5 && Number(n.sugar_g) <= 12) q += 1;
+  // Invented carbs (copied from added sugar) with no carb digit column.
+  if (Number.isFinite(carbs) && carbs < 8 && !/carb[^\n]{0,48}\d/i.test(text)) q -= 6;
+  return q;
 }
 
 const CONSENSUS_KEYS = [
@@ -356,12 +407,15 @@ export function selectBestLabelCandidate(candidates) {
   const ranked = plausible.length ? [...plausible] : [...candidates];
   ranked.sort(
     (a, b) =>
+      snackTableQuality(b) - snackTableQuality(a) ||
       Number(Boolean(b.hasEnergy && b.rowEvidence)) -
         Number(Boolean(a.hasEnergy && a.rowEvidence)) ||
       candidateSupport(b, ranked) - candidateSupport(a, ranked) ||
       (b.rowEvidence || 0) - (a.rowEvidence || 0) ||
       Number(b.hasEnergy || 0) - Number(a.hasEnergy || 0) ||
       Number(isConcentrateShape(b.nutrition)) - Number(isConcentrateShape(a.nutrition)) ||
+      // Prefer a real sugar read when both otherwise look complete (Mad Angles).
+      Number(b.nutrition?.sugar_g != null) - Number(a.nutrition?.sugar_g != null) ||
       (b.fields || 0) - (a.fields || 0) ||
       b.score - a.score
   );
@@ -507,37 +561,97 @@ export async function recognizeLabelImage(worker, buffer, url, deadline = null, 
       regions = [buffer];
     }
   }
-  // Back-of-pack photos usually place ingredients and nutrition in the right
-  // column. OCR that region first so the request budget is spent on larger
-  // table text instead of logos, illustrations and legal copy on the full bag.
+  // Prefer focused table crops before the full frame so budget isn't burned on
+  // logos/lifestyle art. Left-first covers packs with a top-left FSSAI grid;
+  // right-first covers the more common mid-right Maggi/Bingo layout.
+  // Peel marketing/jar panels off first so backOfPack reordering (which assumes
+  // focusedRight/tallMidRight are last) keeps working.
+  let mktPanel = null;
+  let jarPanel = null;
+  if (regions.length >= 11) {
+    jarPanel = regions.pop();
+    mktPanel = regions.pop();
+  }
   if (options.backOfPack && regions.length > 4) {
-    // The focused mid-right band contains the nutrition grid; the taller
-    // mid-right region also includes the ingredients/footnote immediately
-    // above it. Keep broader crops as fallbacks.
-    const focusedTable = regions[regions.length - 1];
+    // regions: [full, leftCol, topLeft, rightCol, bottom, br, midRightBand, tallMidRight, focusedRight]
+    const leftCol = regions[1];
+    const topLeft = regions[2];
+    const focusedRight = regions[regions.length - 1];
+    const tallMidRight = regions[regions.length - 2];
     regions = [
-      focusedTable,
-      regions[4],
-      regions[5] || regions[1],
-      regions[1],
+      topLeft,
+      leftCol,
+      focusedRight,
+      tallMidRight,
+      regions[3] || regions[0],
       regions[0],
-      ...regions.slice(2, 4),
-    ];
+      ...regions.slice(4, -2),
+    ].filter(Boolean);
+  } else if (regions.length > 3) {
+    // nutrition_table / auto path: try top-left + left column before full frame.
+    const full = regions[0];
+    const leftCol = regions[1];
+    const topLeft = regions[2];
+    regions = [topLeft, leftCol, full, ...regions.slice(3)].filter(Boolean);
   } else if (options.backOfPack && regions.length > 1) {
     regions = [regions[1], regions[0], ...regions.slice(2)];
   }
+  if (mktPanel) regions.push(mktPanel);
+  if (jarPanel) regions.push(jarPanel);
 
   // A mid-pass budget timeout must NOT discard the candidates gathered so far.
   // Catch it and fall through to return the best parse we already have, so the
   // caller commits a partial read instead of treating the image as unreadable.
     try {
+    // Brand infographic slides (white text on saturated red/magenta) must invert
+    // FIRST — contrast/soft passes burn the budget and return unusable text.
+    const lightOnDark = await looksLightOnDark(regions[0]).catch(() => false);
+    if (lightOnDark && !overDeadline(deadline)) {
+      const inverted = await preprocessLabelBufferInverted(regions[0]);
+      candidates.push(
+        ...(await collectFromBuffer(worker, inverted, `${url}#inv-early`, ['6', '4'], deadline))
+      );
+      if (regions[1] && !haveCompleteRead(candidates) && !overDeadline(deadline)) {
+        const invRight = await preprocessLabelBufferInverted(regions[1]);
+        candidates.push(
+          ...(await collectFromBuffer(worker, invRight, `${url}#inv-right`, ['6', '4'], deadline))
+        );
+      }
+    }
+
+    // Marketing-slide / jar Nutrition Facts crops (last two extracts): try raw
+    // PSM4 before contrast burns budget on the lifestyle full frame.
+    if (!haveCompleteRead(candidates) && !overDeadline(deadline) && regions.length > 5) {
+      const mkt = regions[regions.length - 2];
+      const jar = regions[regions.length - 1];
+      for (const [buf, tag] of [
+        [mkt, 'mkt'],
+        [jar, 'jar'],
+      ]) {
+        if (!buf || haveCompleteRead(candidates) || overDeadline(deadline)) break;
+        candidates.push(
+          ...(await collectFromBuffer(worker, buf, `${url}#${tag}-raw`, ['4', '6'], deadline))
+        );
+      }
+    }
+
     // Pale grey-on-white marketing nutrition panels (Lay's etc.): try a contrast
     // boost on the full frame FIRST. Soft multi-region passes often burn the
     // budget and return a sparse name-only table that out-ranks later contrast.
-    if (!overDeadline(deadline)) {
+    if (!haveCompleteRead(candidates) && !overDeadline(deadline)) {
       const boosted = await preprocessLabelBufferBoostedContrast(regions[0]);
       candidates.push(
         ...(await collectFromBuffer(worker, boosted, `${url}#contrast-early`, ['4', '6'], deadline))
+      );
+    }
+
+    // Soft pass on the full frame early when the first reads look snack-shaped
+    // but missing sugar / carbs — soft recovers white-on-red star digits
+    // (Mad Angles) that hard thresholding mangles.
+    if (!haveCompleteRead(candidates) && !overDeadline(deadline)) {
+      const softFull = await preprocessLabelBufferSoft(regions[0]);
+      candidates.push(
+        ...(await collectFromBuffer(worker, softFull, `${url}#soft-early`, ['6', '4'], deadline))
       );
     }
 

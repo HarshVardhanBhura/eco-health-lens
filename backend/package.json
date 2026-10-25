@@ -8,18 +8,27 @@
     "start": "node server.js",
     "start:fastify": "node server-fastify.js",
     "dev": "node --watch server.js",
-    "test": "node test/run-product-tests.mjs",
-    "test:live": "node test/run-product-tests.mjs --live"
+    "test": "node test/run-product-tests.mjs && node test/feedback-tests.mjs",
+    "test:live": "node test/run-product-tests.mjs --live",
+    "build:off-index": "node scripts/build-off-india-index.mjs export",
+    "build:off-index:api": "node scripts/build-off-india-index.mjs api",
+    "build:off-index:fast": "node scripts/build-off-india-index.mjs search"
   },
   "engines": {
-    "node": "20.x"
+    "node": "20.x || 24.x"
   },
   "dependencies": {
-    "sharp": "^0.34.5",
+    "sharp": "^0.35.5",
     "tesseract.js": "^5.1.1",
     "zxing-wasm": "^3.1.0"
   },
   "optionalDependencies": {
+    "@gutenye/ocr-node": "^1.4.9",
     "fastify": "^5.2.1"
+  },
+  "overrides": {
+    "@gutenye/ocr-node": {
+      "sharp": "$sharp"
+    }
   }
 }

@@ -97,7 +97,6 @@ body {
 }
 
 .big-score.score-na {
-  color: var(--muted);
   font-size: 2.4rem;
 }
 
@@ -134,16 +133,25 @@ body {
   font-size: 22px;
   font-weight: 700;
   color: #fff;
+  /* Match page badge bands (band-high default until JS applies the score class). */
   background: linear-gradient(135deg, #2e7d32, #43a047);
 }
 
-.big-score.eco {
-  background: linear-gradient(135deg, #1565c0, #42a5f5);
+.big-score.band-low {
+  background: linear-gradient(135deg, #c62828, #e53935);
 }
 
-.big-score.eco-na {
+.big-score.band-mid {
+  background: linear-gradient(135deg, #f57c00, #ffb300);
+}
+
+.big-score.band-high {
+  background: linear-gradient(135deg, #2e7d32, #43a047);
+}
+
+.big-score.eco-na,
+.big-score.score-na {
   background: #9e9e9e;
-  font-size: 22px;
 }
 
 .score-label {
@@ -562,4 +570,129 @@ h2 {
 
 .sources {
   font-style: italic;
+}
+
+/* Listing pages: every product on the page, best score first. */
+.back-btn {
+  display: block;
+  margin: 0 0 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #007185;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.back-btn:hover {
+  text-decoration: underline;
+}
+
+.compare-note {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.compare-group + .compare-group {
+  margin-top: 18px;
+}
+
+.compare-group h2 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.compare-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.compare-item {
+  display: grid;
+  grid-template-columns: 20px 40px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.compare-item:hover:not(:disabled) {
+  border-color: #bdbdbd;
+}
+
+.compare-item:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.compare-rank {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-align: right;
+}
+
+.compare-thumb {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #fff;
+}
+
+.compare-text {
+  min-width: 0;
+}
+
+.compare-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.compare-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.compare-score {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 6px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 13px;
+  color: #fff;
+  background: #9e9e9e;
+}
+
+.compare-score.band-low {
+  background: linear-gradient(135deg, #c62828, #e53935);
+}
+
+.compare-score.band-mid {
+  background: linear-gradient(135deg, #f57c00, #ffb300);
+}
+
+.compare-score.band-high {
+  background: linear-gradient(135deg, #2e7d32, #43a047);
 }

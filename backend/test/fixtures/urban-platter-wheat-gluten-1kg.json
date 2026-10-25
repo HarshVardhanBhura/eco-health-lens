@@ -24,6 +24,24 @@
         "carbs_g": [14, 0.5],
         "sugar_g": [0, 0.1]
       }
+    },
+    {
+      "label": "live BOP OCR: kcal on servings line, Energy row garbled",
+      "text": "Nutrition Facts Ed\nServing size (10g) (Per 100g)\nMahim (W), Mumbai - 400016, Maharashtra, India. 100 servings pac peck 370 22\n) Energy (kcal) xz\nCarbohydrate 14\nAdded Sugars 0g 0%\nProtein 75g\n",
+      "expected": {
+        "energy_kcal": [370, 15],
+        "protein_g": [75, 1],
+        "carbs_g": [14, 1]
+      }
+    },
+    {
+      "label": "live OCR: Protein 75g with %RDA must not scale to 7.5",
+      "text": "Nutrition Facts\nServing size (10g) Per 100g\nEnergy (kcal) 370\nTotal Fat 2g 1%\nSaturated Fat 0.3g 1%\nTrans Fat 0g\nSodium 30mg 1%\nTotal Carbohydrate 14g\nTotal Sugars 0g\nAdded Sugars 0g 0%\nProtein 75g 33%\n",
+      "expected": {
+        "energy_kcal": [370, 1],
+        "protein_g": [75, 1],
+        "carbs_g": [14, 0.5]
+      }
     }
   ],
   "liveImages": {

@@ -1,0 +1,58 @@
+{
+  "name": "Urban Platter Everything & Anything Seasoning 100g",
+  "asin": "B08KFH5MWT",
+  "url": "https://amzn.in/d/01UmUsdW",
+  "barcode": "701098276574",
+  "ingredientsText": "Onion, Spices and Condiments (Chilli, Pepper, Cinnamon, Nutmeg), Iodized Salt, Garlic, Dehydrated Herb (Parsley, Chives), Tomato Powder, Yeast Extract, Lemon Juice Powder, Edible Vegetable Oil (Olive) & Maltodextrin",
+  "expectedAdditiveFlags": [],
+  "expectedVariantCount": 0,
+  "ocrSamples": [
+    {
+      "label": "clean Nutrition Facts per 100g / per serve",
+      "text": "Nutrition Facts\nApprox Values\nNutrient Per 100g Per Serving (10g) %RDA / Serving\nEnergy (kcal) 176 17.5 0.9%\nTotal Fat (g) 2.8 0.3 0.4%\nSaturated Fat (g) 0.0 0.0 0.0%\nTrans Fat (g) 0.0 0.0 0.0%\nCholesterol (mg) 0.0 0.0\nCarbohydrates (g) 31.4 3.1 2.4%\nAdded Sugars (g) 0.0 0.0 0.0%\nTotal Sugars (g) 0.0 0.0\nDietary Fiber (g) 0.0 0.0 0.0%\nProtein (g) 6.3 0.6 1.2%\nSodium (mg) 8013 801.3 40.1%",
+      "expected": {
+        "energy_kcal": [176, 1],
+        "protein_g": [6.3, 0.2],
+        "carbs_g": [31.4, 0.5],
+        "fat_g": [2.8, 0.2],
+        "sugar_g": [0, 0.1],
+        "saturated_fat_g": [0, 0.1],
+        "sodium_mg": [8013, 20]
+      }
+    },
+    {
+      "label": "garbled dark-label OCR must keep per-100g energy and sodium",
+      "text": "Nutrition Facts\nEnergy (kcal) 176 17.5 0.9%\nTotal Fat (g) 2.8 0.3\nSaturated Fat (g) 0.0\nCarbohydrates (g) 31.4 3.1\nTotal Sugars (g) 0.0\nProtein (g) 6.3 0.6\nSodium (mg) 8013 801.3 40.1%",
+      "expected": {
+        "energy_kcal": [176, 1],
+        "protein_g": [6.3, 0.2],
+        "carbs_g": [31.4, 0.5],
+        "fat_g": [2.8, 0.2],
+        "sodium_mg": [8013, 50]
+      }
+    },
+    {
+      "label": "live jar OCR: Total Fat 28 meant 2.8 with carbs/protein intact",
+      "text": "Nutrition Facts\nServing size: 10 g\nEnergy (kcal) 175 17.5 0.9%\nTotal Fat (g) 28 0.3 0.4%\nSaturated Fat (g) 0.0\nCarbohydrates (g) 31.4 3.1 2.4%\nTotal Sugars (g) 0.0\nProtein (g) 6.3 0.6 1.2%\nSodium (mg) 8013 801.3 40.1%",
+      "expected": {
+        "energy_kcal": [175, 2],
+        "protein_g": [6.3, 0.2],
+        "carbs_g": [31.4, 0.5],
+        "fat_g": [2.8, 0.2]
+      }
+    }
+  ],
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/81Fblxb7gpL._UX1500_.jpg",
+    "barcode": "https://m.media-amazon.com/images/I/81hxKiLQoDL._UX1500_.jpg"
+  },
+  "liveExpected": {
+    "barcode": "701098276574",
+    "offMatch": false,
+    "nutrition": {
+      "energy_kcal": [176, 15],
+      "protein_g": [6.3, 1.5],
+      "carbs_g": [31.4, 4]
+    }
+  }
+}

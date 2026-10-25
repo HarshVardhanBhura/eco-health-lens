@@ -1,0 +1,13 @@
+{
+  "name": "ESPERO Kitchen Scissors Stainless (material eco)",
+  "asin": "B0DWK25BJX",
+  "url": "https://www.amazon.in/dp/B0DWK25BJX",
+  "category": "Home & Kitchen > Kitchen Tools",
+  "title": "ESPERO Multi Purpose Made In Japan Kitchen Scissors",
+  "materialsText": "Material: Stainless Steel",
+  "expectedEco": {
+    "estimated": false,
+    "insufficientData": false,
+    "total": { "min": 65, "max": 85 }
+  }
+}

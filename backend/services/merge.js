@@ -11,9 +11,11 @@ import {
   hasCoreNutritionForScore,
   isRealNutriscoreGrade,
   extractSaturatedFatRange,
+  hasDroppedDecimalEvidence,
 } from '../scoring/nutritionParse.js';
 import { sanitizeIngredientsText } from '../scoring/ingredients.js';
 import { extractFromProductImages } from './imageOcr.js';
+import { BROWSER_OCR_ENGINE } from './browserLabelReads.js';
 
 /**
  * Merge page payload with Open Food Facts enrichment.
@@ -78,9 +80,22 @@ export async function mergeProductData(page, offProduct, imageData = null) {
   const hasOffNutrients = Object.keys(offDefined).some((k) => k !== 'per');
   const offHasCore = hasCoreNutritionForScore(offDefined);
   const existingHasCore = hasCoreNutritionForScore(merged.nutrition);
+  // A confident PaddleOCR read of this pack's own label (by the server, or on
+  // the user's device) outranks the record, which can be out of date or scaled
+  // up from a small serving; the record only fills what the label doesn't print.
+  // A Tesseract read still defers to the record: those can be confidently wrong.
+  const labelWins =
+    (imageData?.nutritionEngine === 'paddle' || imageData?.nutritionEngine === BROWSER_OCR_ENGINE) &&
+    Boolean(imageData.nutritionConfident) &&
+    Boolean(merged.nutrition?._fromImage) &&
+    !merged.nutrition?._fromPage &&
+    existingHasCore;
 
   if (hasOffNutrients) {
-    if (!offHasCore && existingHasCore) {
+    if (labelWins) {
+      merged.nutrition = { ...offFillFor(merged.nutrition, offDefined), ...merged.nutrition };
+      merged.labelOverOff = true;
+    } else if (!offHasCore && existingHasCore) {
       // Sparse OFF stub must not overwrite a fuller pack-label OCR read.
       merged.nutrition = { ...offDefined, ...merged.nutrition };
       merged.offNutritionSparse = true;
@@ -209,6 +224,10 @@ function applyImageExtraction(merged, sources, imageData) {
   } else if (
     imgNutrition &&
     imgFields >= 2 &&
+    // With no energy to cross-check them, readings from a table that is
+    // dropping decimal points are ambiguous (protein "63" could be 6.3), so
+    // such a partial read isn't used as the pack's nutrition.
+    (imgNutrition.energy_kcal != null || !hasDroppedDecimalEvidence(imgNutrition, labelText)) &&
     (merged.nutritionInferred ||
       !hasLabelNutrition(merged.nutrition) ||
       imgFields > mergedFields ||
@@ -274,6 +293,19 @@ function applyIngredientInference(merged, sources, imageData = null, page = null
   if (!sources.includes('ingredient_inference')) {
     sources.push('ingredient_inference');
   }
+}
+
+/**
+ * The record's values for what a label read doesn't print. The label's sodium
+ * and the record's salt are the same nutrient, so the label's stands.
+ * @param {Record<string, unknown>} label
+ * @param {Record<string, unknown>} off
+ */
+function offFillFor(label, off) {
+  const fill = { ...off };
+  delete fill.per;
+  if (label.sodium_mg != null || label.sodium_g != null || label.salt_g != null) delete fill.salt_g;
+  return fill;
 }
 
 /** @param {Record<string, unknown>} obj */

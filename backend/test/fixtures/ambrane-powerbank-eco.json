@@ -1,0 +1,14 @@
+{
+  "name": "Ambrane 50000mAh Powerbank (category eco fallback)",
+  "asin": "B0D7C2WTCK",
+  "url": "https://www.amazon.in/Ambrane-50000mAh-Powerbank-Stylo-Max/dp/B0D7C2WTCK",
+  "category": "Electronics > Power Banks",
+  "title": "Ambrane 50000mAh Powerbank Stylo Max",
+  "materialsText": "",
+  "expectedEco": {
+    "estimated": true,
+    "insufficientData": false,
+    "categoryId": "electronics_battery",
+    "total": { "min": 35, "max": 49 }
+  }
+}

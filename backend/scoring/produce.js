@@ -57,11 +57,47 @@ const PROCESSED_EXCLUSIONS = [
   'bar', 'spread', 'seeds', 'seed mix', 'dehydrated', 'freeze dried', 'leather', 'cereal',
 ];
 
+/**
+ * Whole words for prepared foods named after their produce ("Aloo Bhujia",
+ * "Tomato Soup", "French Fries"). Matched as words: "sev" must not hit "seven".
+ */
+const PROCESSED_WORDS = [
+  'bhujia', 'bhujiya', 'sev', 'mixture', 'fries', 'tikki', 'nuggets', 'noodles', 'soup',
+  'snack', 'snacks', 'puffs', 'rings', 'smiles', 'wedges', 'bread', 'gravy',
+  'chutney', 'murabba', 'halwa', 'kasuri', 'instant', 'ready to eat', 'ready to cook',
+  'tea', 'coffee', 'coconut water', 'milk', 'lassi', 'chocolate', 'toffee', 'ice cream',
+];
+
+/**
+ * Fresh produce lists nothing but itself; "potato, gram flour, oil, salt" is a
+ * snack whatever its title says.
+ * @param {string | undefined} ingredientsText
+ */
+function hasPreparedIngredients(ingredientsText) {
+  const text = (ingredientsText || '').toLowerCase();
+  if (!text.trim()) return false;
+  const parts = text.split(/[,;]/).filter((part) => part.trim());
+  return (
+    parts.length >= 3 ||
+    /\b(?:oil|salt|sugar|flour|spices?|masala|preservatives?|emulsifiers?|stabili[sz]ers?|flavou?rs?|acidity regulators?|starch)\b/.test(
+      text
+    )
+  );
+}
+
 /** Breadcrumb/category text that strongly signals fresh produce. */
 const PRODUCE_CATEGORY_HINTS = [
   'fruits & vegetables', 'fruits and vegetables', 'fresh fruits', 'fresh vegetables',
   'fresh produce', 'exotic fruits', 'exotic vegetables', 'fruits & veg', 'fresh fruit',
 ];
+
+/**
+ * Breadcrumb aisles of prepared food. A produce word in a title filed there
+ * names a flavour or an ingredient ("Mad Angles Tomato Madness" under Snack
+ * Foods › Chips), not the fruit or vegetable.
+ */
+const PROCESSED_CATEGORY_RE =
+  /\b(?:snacks?|chips|crisps|namkeens?|biscuits?|cookies?|chocolates?|sweets|confectionery|cand(?:y|ies)|beverages?|drinks?|juices?|breakfast|cereals?|muesli|noodles?|pasta|sauces?|ketchup|spreads?|jams?|pickles?|spices?|masalas?|ready[- ]to[- ](?:eat|cook)|bakery|dairy|cooking|oils?|tea|coffee|baby food)\b/;
 
 /**
  * @param {string} haystack
@@ -78,7 +114,10 @@ function matchesWord(haystack, needle) {
  */
 function looksProcessed(title) {
   const t = ` ${title} `;
-  return PROCESSED_EXCLUSIONS.some((w) => t.includes(w));
+  return (
+    PROCESSED_EXCLUSIONS.some((w) => t.includes(w)) ||
+    PROCESSED_WORDS.some((w) => matchesWord(title, w))
+  );
 }
 
 /**
@@ -100,7 +139,7 @@ function cleanQuery(title) {
 
 /**
  * Detect whether a listing is a fresh fruit/vegetable.
- * @param {{ title?: string, category?: string }} payload
+ * @param {{ title?: string, category?: string, ingredientsText?: string }} payload
  * @returns {{
  *   isProduce: boolean,
  *   key?: string,
@@ -117,7 +156,11 @@ export function detectProduce(payload) {
   if (!title && !category) return { isProduce: false };
 
   // Processed products (mango juice, banana chips, tomato ketchup) are never produce.
-  if (looksProcessed(title)) return { isProduce: false };
+  if (looksProcessed(title) || hasPreparedIngredients(payload.ingredientsText)) {
+    return { isProduce: false };
+  }
+  const categoryProduce = PRODUCE_CATEGORY_HINTS.some((h) => category.includes(h));
+  if (!categoryProduce && PROCESSED_CATEGORY_RE.test(category)) return { isProduce: false };
 
   // 1) Exact table match -> we already have nutrition.
   for (const { alias, item } of ALIAS_INDEX) {
@@ -148,7 +191,6 @@ export function detectProduce(payload) {
   }
 
   // 3) Category breadcrumb says fresh produce -> trust it, look up by title.
-  const categoryProduce = PRODUCE_CATEGORY_HINTS.some((h) => category.includes(h));
   if (categoryProduce && title) {
     const query = cleanQuery(title);
     if (query.length >= 3) {

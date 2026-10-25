@@ -9,11 +9,13 @@ function isProductPage() {
 }
 
 // --- extractors/amazon-in.js ---
+// Extractors read the live page by default; listing mode passes a product page
+// fetched in the background (a DOMParser document) as `doc`.
 const ASIN_REGEX = /(?:\/dp\/|\/gp\/product\/)([A-Z0-9]{10})/i;
 
-function queryFirst(selectors) {
+function queryFirst(selectors, doc = document) {
   for (const sel of selectors) {
-    const el = document.querySelector(sel);
+    const el = doc.querySelector(sel);
     if (el) return el;
   }
   return null;
@@ -23,15 +25,15 @@ function normalizeText(text) {
   return (text || '').replace(/\s+/g, ' ').trim();
 }
 
-function extractAsin() {
-  const match = window.location.pathname.match(ASIN_REGEX);
+function extractAsin(doc = document, href = window.location.href) {
+  const match = new URL(href, location.origin).pathname.match(ASIN_REGEX);
   if (match) return match[1].toUpperCase();
-  const meta = document.querySelector('input[name="ASIN"], #ASIN');
+  const meta = doc.querySelector('input[name="ASIN"], #ASIN');
   if (meta && 'value' in meta) return String(meta.value).toUpperCase();
   return '';
 }
 
-function findTitleElement(selectors) {
+function findTitleElement(selectors, doc = document) {
   return queryFirst(
     selectors.title || [
       '#productTitle',
@@ -40,17 +42,18 @@ function findTitleElement(selectors) {
       '#titleSection h1',
       '#centerCol h1',
       'h1.a-size-large',
-    ]
+    ],
+    doc
   );
 }
 
-function extractTitle(selectors) {
-  const el = findTitleElement(selectors);
+function extractTitle(selectors, doc = document) {
+  const el = findTitleElement(selectors, doc);
   return el ? normalizeText(el.textContent) : '';
 }
 
-function extractCategory(selectors) {
-  const root = queryFirst(selectors.breadcrumbs || ['#wayfinding-breadcrumbs_feature_div']);
+function extractCategory(selectors, doc = document) {
+  const root = queryFirst(selectors.breadcrumbs || ['#wayfinding-breadcrumbs_feature_div'], doc);
   if (!root) return '';
   // Prefer the linked crumb trail Amazon shows (Grocery > Snacks > …) — that's
   // the strongest food vs non-food signal on the page.
@@ -82,7 +85,7 @@ function isValidEan13(code) {
   return (10 - (sum % 10)) % 10 === Number(code[12]);
 }
 
-function extractBarcode(selectors) {
+function extractBarcode(selectors, doc = document) {
   const containers = [
     ...(selectors.detailBullets || []),
     ...(selectors.techSpec || []),
@@ -90,7 +93,7 @@ function extractBarcode(selectors) {
   ];
   let blob = '';
   for (const sel of containers) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       blob += '\n' + (el.textContent || '');
     });
   }
@@ -116,6 +119,12 @@ function extractBarcode(selectors) {
 
   const validEan = unique.filter((c) => c.length === 13 && isValidEan13(c));
   if (validEan.length) return validEan[0];
+
+  // Amazon product details often list a 12-digit UPC (Urban Platter etc.).
+  // Accept labeled UPCs even when checksum is imperfect — house codes still
+  // beat random pack-OCR digit noise for OFF lookup order.
+  const labeledUpc = unique.find((c) => c.length === 12 && /^[1-9]\d{11}$/.test(c));
+  if (labeledUpc) return labeledUpc;
 
   // Avoid random 13-digit Amazon page noise (model numbers, etc.).
   return '';
@@ -156,12 +165,12 @@ function extractIngredientsFromText(text) {
   return '';
 }
 
-function extractIngredients(selectors) {
+function extractIngredients(selectors, doc = document) {
   const parts = [];
-  const info = queryFirst(selectors.importantInfo || ['#important-information']);
+  const info = queryFirst(selectors.importantInfo || ['#important-information'], doc);
   if (info) parts.push(info.textContent || '');
 
-  document
+  doc
     .querySelectorAll(
       '#feature-bullets li, #productFactsDesktopExpander, #productDescription, #aplus_feature_div'
     )
@@ -173,7 +182,7 @@ function extractIngredients(selectors) {
     });
 
   for (const sel of selectors.productDetails || []) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       parts.push(el.textContent || '');
     });
   }
@@ -344,49 +353,94 @@ async function scoreGalleryThumb(blob, meta = {}) {
       stats.avgSaturation >= 0.35;
     if (textHeavyInfographic) tableScore += 35;
     // Branded table slides with light text on a saturated background (e.g.
-    // white-on-magenta NUTRITION slides) have low b/w ratio AND moderate edges,
-    // so both rules above miss them. Sparse-but-structured + saturated = table.
+    // white-on-red WickedGud / white-on-magenta NUTRITION slides). Low b/w
+    // ratio + dense row transitions used to miss these and then the edge
+    // penalty below knocked them out of the nutrition slot entirely.
+    const rowTx = stats.maxRowTransitions || 0;
+    // True brand nutrition panels have visible light text/callouts on a coloured
+    // field. Near-black lifestyle food shots (Paper Boat juice splash) match the
+    // old sat/edge band and stole OCR slots from the real table composite.
     saturatedTableSlide =
       !textHeavyInfographic &&
       stats.avgSaturation >= 0.5 &&
+      stats.lightRatio >= 0.12 &&
       stats.edgeDensity >= 0.04 &&
-      stats.edgeDensity <= 0.13 &&
-      (stats.maxRowTransitions || 0) >= 30 &&
-      (stats.maxRowTransitions || 0) <= 70;
+      stats.edgeDensity <= 0.16 &&
+      (bw < 0.35 || (rowTx >= 25 && rowTx <= 140));
     if (saturatedTableSlide) tableScore += 30;
+    // Dense horizontal row flips (nutrition grids / callout panels) beat plain
+    // white manufacturer address pages that otherwise win on lightRatio alone.
+    if (rowTx >= 45 && rowTx <= 140 && stats.edgeDensity >= 0.04) {
+      tableScore += 28;
+    }
+    // Dark lifestyle / product-splash shots — not pack labels.
+    if (
+      stats.avgSaturation >= 0.4 &&
+      stats.lightRatio < 0.08 &&
+      stats.edgeDensity < 0.07 &&
+      !textHeavyInfographic
+    ) {
+      tableScore -= 35;
+      heroPenalty += 20;
+    }
     barcodeScore += Math.min(40, stats.barTransitions / 8);
     // A single row with dozens of dark/light flips is the bar pattern itself.
-    if ((stats.maxRowTransitions || 0) >= 30) barcodeScore += 25;
+    if (rowTx >= 30) barcodeScore += 25;
     backOfPackScore += stats.edgeDensity * 80;
     if (stats.avgSaturation < 0.45) backOfPackScore += 10;
     // Busy lifestyle / decorated-bag fronts produce huge edge density from
     // scenery or line-art patterns and steal the nutrition slot from quieter
     // white-label BOP photos (Urban Platter wheat gluten, etc.).
+    // Do NOT penalize high-saturation brand nutrition slides.
     if (
       stats.edgeDensity > 0.1 &&
       !textHeavyInfographic &&
-      !saturatedTableSlide
+      !saturatedTableSlide &&
+      stats.avgSaturation < 0.5
     ) {
       tableScore -= 45;
       heroPenalty += 15;
     }
     // Cream/white pack backs with a centered label: high light, low sat, mid gallery.
+    // Require real edge structure so plain manufacturer/FSSAI-address slides
+    // (Paper Boat) do not outrank pack+nutrition composites.
     if (
       stats.lightRatio > 0.35 &&
       stats.avgSaturation < 0.3 &&
+      stats.edgeDensity >= 0.04 &&
       galleryIndex >= 1 &&
       galleryIndex <= 4
     ) {
       tableScore += 28;
       backOfPackScore += 24;
     }
+    // Near-blank white documents (manufacturer address, legal text) — demote.
+    if (
+      stats.lightRatio > 0.65 &&
+      stats.edgeDensity < 0.035 &&
+      stats.avgSaturation < 0.25
+    ) {
+      tableScore -= 45;
+      backOfPackScore -= 15;
+    }
   }
 
   if (galleryIndex === 0) heroPenalty += 25;
-  if (galleryIndex >= 1 && galleryIndex <= 2) backOfPackScore += 22;
+  // Early non-hero thumbs often carry pack+nutrition composites (Paper Boat,
+  // soft-drink callout slides). Prefer ones that already look table-like.
+  if (galleryIndex >= 1 && galleryIndex <= 2) {
+    backOfPackScore += 22;
+    if ((stats?.maxRowTransitions || 0) >= 40 || (stats?.edgeDensity || 0) >= 0.05) {
+      tableScore += 22;
+    } else {
+      tableScore += 8;
+    }
+  }
   if (galleryIndex >= 3 && galleryIndex <= 8) tableScore += 22;
   const totalThumbs = meta.totalThumbs ?? 6;
-  if (galleryIndex >= totalThumbs - 2) barcodeScore += 35;
+  // Late thumbs are only a soft barcode hint — never enough alone to steal
+  // OCR budget from a nutrition/back-of-pack candidate.
+  if (galleryIndex >= totalThumbs - 2) barcodeScore += 12;
 
   if (/mega\s*pack|front\s*(?:of\s*)?pack|hero|lifestyle|perfect\s+snack/i.test(alt)) {
     heroPenalty += 20;
@@ -402,7 +456,9 @@ async function scoreGalleryThumb(blob, meta = {}) {
   if (heroPenalty >= 20 && tableScore < 30) roles.push('hero_lifestyle');
   if (tableScore >= 35) roles.push('nutrition_table_candidate');
   if (backOfPackScore >= 28 && tableScore < 55) roles.push('back_of_pack_candidate');
-  if (barcodeScore >= 25 || galleryIndex >= totalThumbs - 2) roles.push('barcode_candidate');
+  const strongBarcodeSignal =
+    barcodeScore >= 35 || /barcode|ean|gtin/i.test(alt) || (stats?.maxRowTransitions || 0) >= 40;
+  if (strongBarcodeSignal && tableScore < 50) roles.push('barcode_candidate');
   if (!roles.length) roles.push('unknown');
 
   return {
@@ -413,6 +469,9 @@ async function scoreGalleryThumb(blob, meta = {}) {
     roles,
     saturatedTableSlide,
     textHeavyInfographic,
+    maxRowTransitions: stats?.maxRowTransitions || 0,
+    lightRatio: stats?.lightRatio || 0,
+    edgeDensity: stats?.edgeDensity || 0,
   };
 }
 
@@ -619,7 +678,7 @@ function resolveAmazonImageUrl(img) {
   return url && url.startsWith('http') ? url : '';
 }
 
-function extractProductImages() {
+function extractProductImages(doc = document) {
   /** @type {Map<string, { url: string, alt: string, priority?: number, score: number, galleryIndex?: number }>} */
   const byImageId = new Map();
 
@@ -649,7 +708,7 @@ function extractProductImages() {
   // opens. colorImages / hiRes in page scripts still list the full gallery.
   let colorIdx = 0;
   try {
-    const html = document.documentElement?.innerHTML || '';
+    const html = doc.documentElement?.innerHTML || '';
     const hiResRe = /"hiRes"\s*:\s*"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/g;
     let m;
     while ((m = hiResRe.exec(html)) && colorIdx < 40) {
@@ -666,7 +725,7 @@ function extractProductImages() {
   }
 
   let thumbIndex = 0;
-  document.querySelectorAll('#altImages li').forEach((li) => {
+  doc.querySelectorAll('#altImages li').forEach((li) => {
     const img = li.querySelector('img');
     if (!img) return;
     const url = resolveAmazonImageUrl(img);
@@ -675,7 +734,7 @@ function extractProductImages() {
     thumbIndex += 1;
   });
 
-  document
+  doc
     .querySelectorAll(
       '#imageBlock img, #imgBlkFront, #imgTagWrapperId img, #ivImagesTab img, .imageThumbnail img'
     )
@@ -687,7 +746,7 @@ function extractProductImages() {
     });
 
   // A+ / below-fold marketing blocks often carry the only nutrition infographic.
-  document
+  doc
     .querySelectorAll('#aplus_feature_div img, #productDescription img')
     .forEach((img) => {
       const url = resolveAmazonImageUrl(img);
@@ -697,7 +756,7 @@ function extractProductImages() {
       }
     });
 
-  const landing = document.querySelector('#landingImage, #imgBlkFront');
+  const landing = doc.querySelector('#landingImage, #imgBlkFront');
   const landingUrl = landing ? resolveAmazonImageUrl(landing) : '';
   if (landingUrl) {
     const landingAlt = (landing?.alt || '').trim() || 'Main product image';
@@ -725,7 +784,7 @@ function extractProductImages() {
   }));
 }
 
-function extractNutritionPageText(selectors) {
+function extractNutritionPageText(selectors, doc = document) {
   const keywords = selectors.nutritionKeywords || ['nutrition'];
   let blob = '';
 
@@ -739,14 +798,14 @@ function extractNutritionPageText(selectors) {
     }
   };
 
-  document.querySelectorAll('table').forEach((table) => addIfNutrition(table.textContent || ''));
-  document
+  doc.querySelectorAll('table').forEach((table) => addIfNutrition(table.textContent || ''));
+  doc
     .querySelectorAll(
       '#important-information, #productDetails_feature_div, #aplus_feature_div, #productDescription, #productFactsDesktopExpander'
     )
     .forEach((el) => addIfNutrition(el.textContent || ''));
 
-  document.querySelectorAll('h1, h2, h3, h4, h5, strong, b, span').forEach((el) => {
+  doc.querySelectorAll('h1, h2, h3, h4, h5, strong, b, span').forEach((el) => {
     if (!/nutrition|nutritional/i.test(el.textContent || '')) return;
     const block = el.closest('div, section, table, li') || el.parentElement;
     if (block) addIfNutrition(block.textContent || '');
@@ -755,17 +814,17 @@ function extractNutritionPageText(selectors) {
   return blob.trim().slice(0, 12000);
 }
 
-function extractNutrition(selectors) {
-  const blob = extractNutritionPageText(selectors);
+function extractNutrition(selectors, doc = document) {
+  const blob = extractNutritionPageText(selectors, doc);
   const parsed = parseNutritionTable(blob);
   return Object.keys(parsed).filter((k) => k !== 'per' && parsed[k] != null).length > 0
     ? parsed
     : null;
 }
 
-function extractMaterials(selectors) {
+function extractMaterials(selectors, doc = document) {
   const parts = [];
-  const titleEl = findTitleElement(selectors);
+  const titleEl = findTitleElement(selectors, doc);
   if (titleEl) parts.push(titleEl.textContent || '');
 
   const containers = [
@@ -774,17 +833,25 @@ function extractMaterials(selectors) {
     ...(selectors.productDetails || []),
   ];
   for (const sel of containers) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       parts.push(el.textContent || '');
     });
   }
 
-  document.querySelectorAll('#feature-bullets li').forEach((el) => {
-    const t = (el.textContent || '').toLowerCase();
-    if (/material|fabric|composition|cotton|polyester|leather|wood|metal|plastic|nylon|wool|linen|hemp|acrylic|spandex|silicone|steel|glass|rubber/.test(t)) {
-      parts.push(el.textContent || '');
-    }
-  });
+  doc
+    .querySelectorAll(
+      '#feature-bullets li, #productOverview_feature_div, #productFactsDesktopExpander, #productDescription, #aplus_feature_div'
+    )
+    .forEach((el) => {
+      const t = (el.textContent || '').toLowerCase();
+      if (
+        /material|fabric|composition|cotton|polyester|leather|wood|metal|plastic|nylon|wool|linen|hemp|acrylic|spandex|silicone|steel|glass|rubber|battery|lithium|aluminium|aluminum|stainless/.test(
+          t
+        )
+      ) {
+        parts.push(el.textContent || '');
+      }
+    });
 
   const blob = parts.join('\n');
   const labeled = findLabeledValue(blob, [
@@ -803,8 +870,8 @@ function extractMaterials(selectors) {
   return normalizeText(labeled || blob).slice(0, 4000);
 }
 
-function extractPackWeight(selectors) {
-  const title = extractTitle(selectors);
+function extractPackWeight(selectors, doc = document) {
+  const title = extractTitle(selectors, doc);
   const fromTitle = title.match(/\b(\d+(?:\.\d+)?)\s*(?:g|gm|gram|grams|kg|ml|l)\b/i);
   if (fromTitle) {
     let n = parseFloat(fromTitle[1]);
@@ -819,7 +886,7 @@ function extractPackWeight(selectors) {
     ...(selectors.productDetails || []),
     '#productOverview_feature_div',
   ]) {
-    document.querySelectorAll(sel).forEach((el) => {
+    doc.querySelectorAll(sel).forEach((el) => {
       blob += '\n' + (el.textContent || '');
     });
   }
@@ -838,6 +905,38 @@ function extractPackWeight(selectors) {
     if (n > 0 && n < 50000) return Math.round(n);
   }
   return undefined;
+}
+
+/**
+ * Brand from the product overview table or the byline ("Visit the MAGGI
+ * Store") — the backend matches Open Food Facts products by brand + name.
+ * @param {Document} [doc]
+ */
+function extractBrand(doc = document) {
+  const overview = normalizeText(doc.querySelector('#productOverview_feature_div tr.po-brand td:last-child')?.textContent);
+  if (overview) return overview.slice(0, 80);
+  return normalizeText(doc.querySelector('#bylineInfo')?.textContent)
+    .replace(/^visit the\s+/i, '')
+    .replace(/\s+store$/i, '')
+    .replace(/^brand:\s*/i, '')
+    .slice(0, 80);
+}
+
+/**
+ * The gallery's image IDs in Amazon's own order (from the page's image data,
+ * identical on the live page and a fetched copy). The backend shares pack-label
+ * reads under this key.
+ * @param {Document} [doc]
+ */
+function extractGalleryImageIds(doc = document) {
+  const html = doc.documentElement?.innerHTML || '';
+  /** @type {string[]} */
+  const ids = [];
+  for (const m of html.matchAll(/"hiRes"\s*:\s*"https:\/\/m\.media-amazon\.com\/images\/I\/([A-Za-z0-9+_-]+)\./g)) {
+    if (!ids.includes(m[1])) ids.push(m[1]);
+    if (ids.length >= 10) break;
+  }
+  return ids;
 }
 
 function extractRawHints(ingredientsText, nutrition, materialsText) {
@@ -1039,6 +1138,40 @@ async function cropMidRightLabelBand(blob) {
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(bmp, left, top, w, h, 0, 0, w, h);
+    bmp.close();
+    const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.94));
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Left ~58% band for brand nutrition panels (table left, ingredients right).
+ * @param {Blob} blob
+ */
+async function cropLeftNutritionBand(blob) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    if (bmp.width < 400 || bmp.height < 400) {
+      bmp.close();
+      return null;
+    }
+    const w = Math.floor(bmp.width * 0.58);
+    const h = bmp.height;
+    if (w < 240) {
+      bmp.close();
+      return null;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bmp.close();
+      return null;
+    }
+    ctx.drawImage(bmp, 0, 0, w, h, 0, 0, w, h);
     bmp.close();
     const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.94));
     return out || null;
@@ -1370,29 +1503,20 @@ async function buildOcrBuffersFromCandidate(candidate, imageRole) {
 
   await pushBuf(blob, candidate.url, imageRole);
 
-  if (imageRole === 'back_of_pack') {
-    const region =
-      (await cropMidRightLabelBand(blob)) ||
-      (await cropBottomRightQuadrant(blob)) ||
-      (await cropBottomHalf(blob));
-    if (region) {
-      const boosted = await cropThenUpscaleForOcr(region);
-      await pushBuf(boosted, `${candidate.url}#back-crop-br`, 'back_of_pack');
-    }
-  } else if (
-    imageRole === 'nutrition_table' ||
-    candidate.saturatedTableSlide ||
-    candidate.textHeavyInfographic
+  // For saturated brand nutrition panels only, also send a left-band crop —
+  // the table sits on the left and full-frame OCR bleeds ingredient text.
+  if (
+    imageRole === 'nutrition_table' &&
+    candidate.saturatedTableSlide &&
+    blob.size > 0
   ) {
-    const squarePack =
-      !candidate.saturatedTableSlide &&
-      !candidate.textHeavyInfographic &&
-      (candidate.galleryIndex ?? -1) >= 1;
-    if (squarePack) {
-      const midRight = await cropMidRightLabelBand(blob);
-      if (midRight) {
-        await pushBuf(midRight, `${candidate.url}#label-crop-midright`, 'nutrition_table');
+    try {
+      const left = await cropLeftNutritionBand(blob);
+      if (left) {
+        await pushBuf(left, `${candidate.url}#label-crop-left`, 'nutrition_table');
       }
+    } catch {
+      /* full frame still queued */
     }
   }
 
@@ -1518,13 +1642,45 @@ function pickTriageOcrSlots(triage, landingImageUrl) {
     ocrCandidates.push({ pick, role });
   };
 
-  // Barcode first (reserve slots): products like Bingo Chilli only score via
-  // dedicated EAN slide → OFF. If nutrition fills the upload cap first, that
-  // slide never reaches zxing and we fall back to ingredient estimates.
-  const barcodeByScore = [...list]
-    .filter((t) => t.roles?.includes('barcode_candidate'))
-    .sort((a, b) => b.barcodeScore - a.barcodeScore);
-  for (const t of barcodeByScore.slice(0, 2)) addCandidate(t, 'barcode');
+  // Nutrition / brand panels FIRST — users need a real pack rating. Barcodes
+  // still get a slot, but must not consume the first OCR buffers on grocery
+  // listings where the red nutrition slide is the only usable label.
+  //
+  // Force early gallery thumbs (idx 1–2) before saturated-lifestyle scoring.
+  // Paper Boat / soft-drink listings put the pack+nutrition composite there;
+  // dark splash shots further down used to fill every OCR buffer first.
+  const earlyGallery = [...list]
+    .filter((t) => {
+      const idx = t.galleryIndex ?? -1;
+      return idx >= 1 && idx <= 2 && !t.roles?.includes('hero_lifestyle');
+    })
+    .sort((a, b) => b.tableScore - a.tableScore);
+  for (const t of earlyGallery) {
+    addCandidate(t, 'nutrition_table');
+  }
+
+  const nutritionByScore = [...list]
+    .filter((t) => !t.roles?.includes('hero_lifestyle'))
+    .filter(
+      (t) =>
+        t.roles?.includes('nutrition_table_candidate') ||
+        t.saturatedTableSlide ||
+        t.textHeavyInfographic
+    )
+    .sort((a, b) => {
+      const rank = (t) =>
+        (t.textHeavyInfographic ? 30 : 0) +
+        (t.saturatedTableSlide ? 20 : 0) +
+        // Prefer dense table-row structure over colour alone.
+        Math.min(30, (t.maxRowTransitions || 0) / 3) +
+        (t.tableScore || 0);
+      return rank(b) - rank(a);
+    });
+  for (const t of nutritionByScore.slice(0, 3)) {
+    addCandidate(t, 'nutrition_table');
+  }
+
+  addCandidate(nutritionPick, nutritionRole);
 
   // Always cover early non-hero gallery slots. Quiet white-label BOP photos
   // (wheat gluten, flour bags) often lose pure visual triage to busier
@@ -1532,7 +1688,7 @@ function pickTriageOcrSlots(triage, landingImageUrl) {
   const midGallery = [...list]
     .filter((t) => {
       const idx = t.galleryIndex ?? -1;
-      return idx >= 1 && idx <= 4 && !t.roles?.includes('hero_lifestyle');
+      return idx >= 1 && idx <= 5 && !t.roles?.includes('hero_lifestyle');
     })
     .sort(
       (a, b) =>
@@ -1541,23 +1697,22 @@ function pickTriageOcrSlots(triage, landingImageUrl) {
         (a.tableScore + a.backOfPackScore)
     );
   for (const t of midGallery.slice(0, 3)) {
-    // Always back_of_pack: mid-right/BR crops + barcodeImage for pack EANs.
-    addCandidate(t, 'back_of_pack');
-  }
-
-  addCandidate(nutritionPick, nutritionRole);
-
-  const nutritionByScore = [...list]
-    .filter((t) => !t.roles?.includes('hero_lifestyle'))
-    .filter((t) => t.roles?.includes('nutrition_table_candidate'))
-    .sort((a, b) => b.tableScore - a.tableScore);
-  for (const t of nutritionByScore.slice(0, 4)) {
-    const role = t.roles?.includes('back_of_pack_candidate') &&
-      !t.roles?.includes('nutrition_table_candidate')
-      ? 'back_of_pack'
-      : 'nutrition_table';
+    // Mid gallery often holds the real nutrition infographic (red/magenta
+    // brand panels). Forcing back_of_pack used to lock the image id before
+    // the nutrition slot ran — and preferInvert never got set.
+    const role =
+      t.saturatedTableSlide ||
+      t.textHeavyInfographic ||
+      t.roles?.includes('nutrition_table_candidate')
+        ? 'nutrition_table'
+        : 'back_of_pack';
     addCandidate(t, role);
   }
+
+  const barcodeByScore = [...list]
+    .filter((t) => t.roles?.includes('barcode_candidate'))
+    .sort((a, b) => b.barcodeScore - a.barcodeScore);
+  for (const t of barcodeByScore.slice(0, 1)) addCandidate(t, 'barcode');
 
   return { nutritionPick, nutritionRole, secondPick, secondRole, thirdPick, ocrCandidates };
 }
@@ -1619,10 +1774,11 @@ function pickBalancedOcrQueue(ranked, limit) {
     }
   };
 
-  // Priority 1: dedicated barcode slides (OFF lookup before heavy OCR).
-  push(barcodeOnly.slice(0, 2));
-  push(nutritionOnly.slice(0, 3));
+  // Nutrition / back-of-pack first — incomplete OFF records need a pack table,
+  // and barcode-only slots used to exhaust the buffer budget before OCR ran.
+  push(nutritionOnly.slice(0, 4));
   push(dual.slice(0, 2));
+  push(barcodeOnly.slice(0, 1));
   push(rest.slice(0, 1));
   push(ranked);
   return picked.slice(0, limit);
@@ -1639,28 +1795,27 @@ function pickBalancedOcrQueue(ranked, limit) {
  * @param {Array<{ url: string, alt: string, priority: number, nutritionImage?: boolean, barcodeImage?: boolean }>} queue
  */
 function queueNonLandingGalleryForOcr(gallerySweep, queue) {
-  // Later gallery thumbs (index 2+) are more often nutrition/ingredients/back-of-pack.
+  // Prefer likely nutrition / label thumbs first. Position alone never forces
+  // barcode-only — that used to starve the real nutrition slide of OCR budget.
   const sorted = [...gallerySweep].sort((a, b) => {
-    const ai = a.galleryIndex ?? 0;
-    const bi = b.galleryIndex ?? 0;
-    if (ai !== bi) return bi - ai;
-    return b.nutritionScore - a.nutritionScore;
+    if (b.nutritionScore !== a.nutritionScore) return b.nutritionScore - a.nutritionScore;
+    return (a.galleryIndex ?? 0) - (b.galleryIndex ?? 0);
   });
   const nonLanding = sorted.filter((i) => !i.isLanding);
-  const total = nonLanding.length;
-  for (let i = 0; i < nonLanding.length; i++) {
-    const img = nonLanding[i];
+  for (const img of nonLanding) {
     const id = amazonImageId(img.url);
     if (queue.some((q) => amazonImageId(q.url) === id)) continue;
     const idx = img.galleryIndex ?? 0;
-    // Last ~2 non-landing thumbs: treat as barcode-only (priority 1 for OFF).
-    const nearEnd = i < 2 || idx >= Math.max(0, (img.galleryIndex ?? total) - 2);
     const isBarcodeHint = /barcode|ean|gtin/i.test(img.alt || '');
-    if (nearEnd || isBarcodeHint) {
+    const looksLikeLabel =
+      img.isNutrition ||
+      img.nutritionScore >= 18 ||
+      /nutrition|ingredient|label|facts|per\s*100|fssai|back\s*of/i.test(img.alt || '');
+    if (isBarcodeHint && !looksLikeLabel) {
       queue.push({
         url: img.url,
         alt: img.alt || '',
-        priority: 7500 + Math.min(idx, 6) * 10,
+        priority: 5200 + Math.min(idx, 6) * 10,
         nutritionImage: false,
         barcodeImage: true,
         imageRole: 'barcode',
@@ -1669,10 +1824,10 @@ function queueNonLandingGalleryForOcr(gallerySweep, queue) {
       queue.push({
         url: img.url,
         alt: img.alt || '',
-        priority: 4700 + img.nutritionScore + Math.min(idx, 6) * 80,
+        priority: 5600 + img.nutritionScore + Math.min(idx, 8) * 40,
         nutritionImage: true,
         barcodeImage: false,
-        imageRole: 'nutrition_table',
+        imageRole: looksLikeLabel ? 'nutrition_table' : 'back_of_pack',
       });
     }
   }
@@ -1838,16 +1993,29 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
       /** @type {Array<object>} */
       const triageBuffers = [];
       const MAX_TRIAGE_BUFFERS = weakGallery ? 8 : 6;
-      // Priority 1: barcode-role uploads so zxing/OFF runs before nutrition OCR.
+      const MAX_UNIQUE_OCR_IMAGES = weakGallery ? 5 : 4;
+      const uniqueOcrIds = () =>
+        new Set(
+          triageBuffers
+            .filter((b) => b.imageRole !== 'barcode')
+            .map((b) => amazonImageId(b.url))
+            .filter(Boolean)
+        );
+      // Full frames first (all candidates), then optional left-crops. Lifestyle
+      // #label-crop-left pairs used to exhaust the 6-buffer cap before the real
+      // nutrition composite was uploaded.
       const orderedCandidates = [
-        ...ocrCandidates.filter((c) => c.role === 'barcode'),
         ...ocrCandidates.filter((c) => c.role !== 'barcode'),
+        ...ocrCandidates.filter((c) => c.role === 'barcode'),
       ];
       for (const { pick, role } of orderedCandidates) {
         if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
         if (clientBc && role === 'barcode') continue;
+        if (role !== 'barcode' && uniqueOcrIds().size >= MAX_UNIQUE_OCR_IMAGES) break;
         try {
-          const bufs = await buildOcrBuffersFromCandidate(pick, role);
+          // First pass: full frame only (skip saturated left-crop).
+          const pickNoCrop = { ...pick, saturatedTableSlide: false };
+          const bufs = await buildOcrBuffersFromCandidate(pickNoCrop, role);
           for (const buf of bufs) {
             if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
             if (triageBuffers.some((b) => b.url === buf.url)) continue;
@@ -1855,6 +2023,24 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
           }
         } catch (e) {
           console.warn('[EcoHealth] triage buffer failed', role, e);
+        }
+      }
+      // Second pass: left-crop only for true saturated brand panels still in set.
+      for (const { pick, role } of orderedCandidates) {
+        if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
+        if (role !== 'nutrition_table' || !pick.saturatedTableSlide) continue;
+        const id = amazonImageId(pick.url || '');
+        if (!id || !uniqueOcrIds().has(id)) continue;
+        try {
+          const bufs = await buildOcrBuffersFromCandidate(pick, role);
+          for (const buf of bufs) {
+            if (!/#label-crop-left/i.test(buf.url || '')) continue;
+            if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
+            if (triageBuffers.some((b) => b.url === buf.url)) continue;
+            triageBuffers.push(buf);
+          }
+        } catch {
+          /* full frame already queued */
         }
       }
       await supplementBarcodeBuffers(triageBuffers, images, {
@@ -1904,7 +2090,10 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
           if (idx === 0) continue;
           const id = amazonImageId(img.url || '');
           if (!id || triageBuffers.some((b) => amazonImageId(b.url) === id)) continue;
-          const role = idx >= Math.max(2, (images.length || 1) - 3) ? 'barcode' : 'back_of_pack';
+          // Prefer back-of-pack / nutrition over barcode-only for late gallery
+          // slots unless the alt text explicitly points at a barcode slide.
+          const isBarcodeHint = /barcode|ean|gtin/i.test(img.alt || '');
+          const role = isBarcodeHint ? 'barcode' : 'back_of_pack';
           try {
             const buf = await buildOcrBufferFromCandidate(
               {
@@ -1983,22 +2172,24 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
       return forcedBuffers;
     }
 
-    // Fallback: still prioritize barcode-only slots from gallery positions.
+    // Fallback: still prioritize mid-gallery product photos as back-of-pack /
+    // nutrition candidates so label OCR can run when triage returned nothing.
     const gallery = [...(images || [])].sort(
       (a, b) => (a.galleryIndex ?? 0) - (b.galleryIndex ?? 0)
     );
-    const midStart = Math.max(0, Math.floor(gallery.length * 0.35));
-    const midEnd = Math.min(gallery.length, Math.ceil(gallery.length * 0.9));
-    for (const img of [...gallery.slice(midStart, midEnd), ...gallery.slice(-4)]) {
+    const midStart = Math.max(0, Math.floor(gallery.length * 0.2));
+    const midEnd = Math.min(gallery.length, Math.ceil(gallery.length * 0.95));
+    for (const img of [...gallery.slice(midStart, midEnd), ...gallery.slice(1)]) {
       const id = amazonImageId(img.url);
       if (!id || queue.some((q) => amazonImageId(q.url) === id)) continue;
+      const isBarcodeHint = /barcode|ean|gtin/i.test(img.alt || '');
       queue.push({
         url: toFullResAmazonImageUrl(img.url),
         alt: img.alt || '',
-        priority: 7000,
-        nutritionImage: false,
-        barcodeImage: true,
-        imageRole: 'barcode',
+        priority: isBarcodeHint ? 7000 : 6500,
+        nutritionImage: !isBarcodeHint,
+        barcodeImage: isBarcodeHint,
+        imageRole: isBarcodeHint ? 'barcode' : 'back_of_pack',
         galleryIndex: img.galleryIndex,
       });
     }
@@ -2135,7 +2326,7 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
   /** @type {Array<{ base64: string, mimeType: string, alt: string, url: string }>} */
   const buffers = [];
 
-  const maxBuffers = selectedOnly ? 2 : autoNutrition ? 6 : 3;
+  const maxBuffers = selectedOnly ? 2 : autoNutrition ? 7 : 3;
   const toFetch = selectedOnly
     ? ranked.slice(0, 1)
     : pickBalancedOcrQueue(ranked, maxBuffers);
@@ -2241,28 +2432,40 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
   return buffers.length ? buffers : undefined;
 }
 
-function buildPayload(selectorRegistry) {
-  const asin = extractAsin();
+/**
+ * @param {object} selectorRegistry
+ * @param {Document} [doc] page to read — listing mode passes a fetched product page
+ * @param {string} [href] that page's URL
+ */
+function buildPayload(selectorRegistry, doc = document, href = window.location.href) {
+  const asin = extractAsin(doc, href);
   if (!asin) return null;
 
-  const title = extractTitle(selectorRegistry);
-  const category = extractCategory(selectorRegistry);
-  const ingredientsText = extractIngredients(selectorRegistry);
-  const nutrition = extractNutrition(selectorRegistry);
-  const nutritionPageText = extractNutritionPageText(selectorRegistry) || undefined;
-  const barcode = extractBarcode(selectorRegistry);
-  const materialsText = extractMaterials(selectorRegistry);
-  const packWeightG = extractPackWeight(selectorRegistry);
-  const productImages = extractProductImages();
-  const selectedImageUrl = getActiveGalleryImageUrl() || undefined;
+  const title = extractTitle(selectorRegistry, doc);
+  const category = extractCategory(selectorRegistry, doc);
+  const ingredientsText = extractIngredients(selectorRegistry, doc);
+  const nutrition = extractNutrition(selectorRegistry, doc);
+  const nutritionPageText = extractNutritionPageText(selectorRegistry, doc) || undefined;
+  const barcode = extractBarcode(selectorRegistry, doc);
+  const materialsText = extractMaterials(selectorRegistry, doc);
+  const packWeightG = extractPackWeight(selectorRegistry, doc);
+  // Pack images only feed OCR, which runs for the open product page; a page
+  // fetched for a listing card is scored from its text alone.
+  const live = doc === document;
+  const productImages = live ? extractProductImages(doc) : [];
+  const selectedImageUrl = live ? getActiveGalleryImageUrl() : '';
   const rawHints = extractRawHints(ingredientsText, nutrition, materialsText);
+  const brand = extractBrand(doc);
+  const galleryImageIds = extractGalleryImageIds(doc);
 
   return {
     retailer: 'amazon_in',
     asin,
-    url: window.location.href,
+    url: href,
     title,
+    brand: brand || undefined,
     category,
+    galleryImageIds: galleryImageIds.length ? galleryImageIds : undefined,
     barcode: barcode || undefined,
     ingredientsText: ingredientsText || undefined,
     materialsText: materialsText || undefined,
@@ -2374,6 +2577,14 @@ function displayScore(result, phase = 'done') {
     if (result.eco.insufficientData || result.eco.total == null) {
       return { score: 'N/A', band: 'band-mid', label: 'No eco data', icon: '?' };
     }
+    if (result.eco.estimated || result.estimated) {
+      return {
+        score: String(result.eco.total),
+        band: scoreBand(result.eco.total),
+        label: 'Estimated',
+        icon: '≈',
+      };
+    }
     return {
       score: String(result.eco.total),
       band: scoreBand(result.eco.total),
@@ -2420,30 +2631,12 @@ function ensureBadge() {
       return;
     }
 
-    // Port connect runs in the same user-gesture turn as the click (reliable panel open).
-    try {
-      chrome.runtime.connect({ name: 'ecohealth-open-panel' });
-    } catch (err) {
-      console.warn('[EcoHealth] panel connect', err);
-    }
-
-    chrome.runtime.sendMessage(
-      {
-        type: 'OPEN_PANEL',
-        asin: lastAnalysis.payload?.asin,
-        result: lastAnalysis.result,
-        payload: lastAnalysis.payload,
-      },
-      (response) => {
-        if (chrome.runtime.lastError) {
-          console.warn('[EcoHealth] open panel:', chrome.runtime.lastError.message);
-          return;
-        }
-        if (response && !response.ok) {
-          console.warn('[EcoHealth] open panel failed:', response.error);
-        }
-      }
-    );
+    openPanelFromPage({
+      asin: lastAnalysis.payload?.asin,
+      result: lastAnalysis.result,
+      payload: lastAnalysis.payload,
+      view: 'detail',
+    });
   });
 
   if (title.parentElement) {
@@ -2520,9 +2713,12 @@ function isGoodEnoughResult(result) {
   if (result.health?.insufficientData) return false;
   if (result.enrichment?.nutritionSource === 'label_ocr') return true;
   // Sparse OFF matches must still run pack-image OCR — do not treat offMatched alone as done.
+  // Neither is a match by name: no barcode vouches for it, so the pack's own
+  // label is read too (the server keeps the match when the read falls short).
   if (
     (result.enrichment?.nutritionSource === 'open_food_facts' || result.enrichment?.offMatched) &&
-    result.enrichment?.nutritionComplete
+    result.enrichment?.nutritionComplete &&
+    result.enrichment?.offMatchedBy !== 'name'
   ) {
     return true;
   }
@@ -2590,6 +2786,87 @@ async function requestAnalysisWithRetry(payload, forceRefresh = false) {
   return result;
 }
 
+/**
+ * Read the pack photos on this device (the service worker's on-device OCR:
+ * PaddleOCR on WebGPU), so the server parses their text instead of reading the
+ * uploads itself. Null where this device can't (no WebGPU with fp16 shaders)
+ * or the read fails: the server then reads the label from the uploads, as before.
+ * @param {Array<{ base64?: string, mimeType?: string, url?: string, imageRole?: string }> | undefined} buffers
+ */
+async function readLabelsOnDevice(buffers) {
+  // Full frames only: the crops and barcode slides are for the server's
+  // Tesseract and barcode passes.
+  /** @type {Map<string, object>} what the server orders and weighs the photos by */
+  const hints = new Map();
+  const photos = [];
+  for (const b of buffers || []) {
+    if (!b?.base64 || b.imageRole === 'barcode' || (b.url || '').includes('#')) continue;
+    const id = amazonImageId(b.url || '');
+    if (!id || hints.has(id)) continue;
+    hints.set(id, {
+      imageRole: b.imageRole || null,
+      labelImage: Boolean(b.nutritionImage || b.barcodeImage),
+      preferInvert: Boolean(b.preferInvert),
+      triageScore: b.triageScore || 0,
+    });
+    photos.push({ id, base64: b.base64, mimeType: b.mimeType || 'image/jpeg' });
+  }
+  if (!photos.length) return null;
+  const started = Date.now();
+  const answer = await sendRuntimeMessage({ type: 'READ_LABELS_ON_DEVICE', photos });
+  if (!answer?.ok) {
+    console.info('[EcoHealth] label not read on this device:', answer?.reason || 'no answer', '— the server reads it');
+    return null;
+  }
+  const read = answer.photos.filter((p) => !p.error);
+  console.info('[EcoHealth] label photos read on this device:', read.length, `in ${Date.now() - started} ms`);
+  if (!read.length) return null;
+  return {
+    engine: answer.engine,
+    photos: read.map((p) => ({ imageId: p.id, ...hints.get(p.id), width: p.width, height: p.height, lines: p.lines })),
+  };
+}
+
+/** Longest a product page waits for its pack-label read. */
+const DEEP_ANALYSIS_MAX_MS = 6 * 60_000;
+
+/**
+ * Pack-image OCR runs as a server job that is polled, so a slow host finishes
+ * reading the label instead of being cut off at the request timeout (which
+ * left "insufficient data").
+ * @param {object} payload
+ * @param {{ publish?: boolean }} [opts] publish: false keeps it provisional
+ */
+async function requestDeepAnalysis(payload, opts = {}) {
+  const publish = opts.publish !== false;
+  const submitted = await sendRuntimeMessage({ type: 'SUBMIT_DEEP_ANALYSIS', payload, publish });
+  if (submitted?.unsupported) {
+    // Backend without jobs: one request, within the old time limit.
+    return Promise.race([
+      requestAnalysis(payload, true, publish),
+      new Promise((resolve) => setTimeout(() => resolve(null), 28_000)),
+    ]);
+  }
+  if (submitted?.busy) console.warn('[EcoHealth] server busy reading other labels — keeping page-only result');
+  if (!submitted?.ok || !submitted.job) return null;
+
+  const meta = { asin: payload.asin, title: payload.title, url: payload.url };
+  const deadline = Date.now() + DEEP_ANALYSIS_MAX_MS;
+  let job = submitted.job;
+  let delay = 2000;
+  while (job.status === 'queued' || job.status === 'running') {
+    // Navigated to another product: the badge no longer shows this one.
+    if (Date.now() > deadline || extractAsin() !== payload.asin) return null;
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(5000, delay + 500);
+    const polled = await sendRuntimeMessage({ type: 'POLL_DEEP_ANALYSIS', jobId: job.jobId, meta, publish });
+    if (!polled?.ok || !polled.job) return null;
+    job = polled.job;
+  }
+  if (job.status !== 'done') console.warn('[EcoHealth] label read failed:', job.error);
+  return job.status === 'done' ? job.result : null;
+}
+
 async function run(options = {}) {
   if (analysisRunning) {
     console.info('[EcoHealth] analysis already running — skipping duplicate run');
@@ -2653,16 +2930,16 @@ async function runAnalysis(forceRefresh) {
     console.info('[EcoHealth] skipping gallery OCR for non-food listing');
   }
 
-  /** @type {Array<object> | undefined} */
-  let triageResults;
-  if (fetchOcrImages && (payload.productImages || []).length) {
-    triageResults = await triageGalleryImages(payload.productImages || []);
-    const clientBc = await detectClientBarcodeFromTriage(triageResults);
-    if (clientBc) {
-      payload.clientDetectedBarcode = clientBc;
-      if (!payload.barcode) payload.barcode = clientBc;
-    }
-  }
+  // Gallery triage downloads and inspects every gallery image (~10 s); only
+  // the label read and the pack-barcode lookup need it, so the page-text score
+  // goes first instead of waiting behind it.
+  const triagePromise =
+    fetchOcrImages && (payload.productImages || []).length
+      ? triageGalleryImages(payload.productImages || []).catch((e) => {
+          console.warn('[EcoHealth] gallery triage failed', e);
+          return undefined;
+        })
+      : null;
 
   const richPageData =
     payload.rawHints?.hasNutrition &&
@@ -2672,6 +2949,9 @@ async function runAnalysis(forceRefresh) {
   if (richPageData) {
     console.info('[EcoHealth] page already has nutrition + ingredients — skipping gallery OCR');
   }
+  // Start the on-device label reader while the page-text score and the gallery
+  // triage run, so it's ready when the label photos are.
+  if (fetchOcrImages && !richPageData) sendRuntimeMessage({ type: 'OCR_WARMUP' });
   // Phase 1: page text + Amazon barcode → Open Food Facts (no image upload).
   let result = await requestAnalysisWithRetry(
     stripImagesForQuickAnalyze(payload),
@@ -2687,6 +2967,22 @@ async function runAnalysis(forceRefresh) {
   }
   if (result?.enrichment?.offMatched) {
     console.info('[EcoHealth] OFF hit (page barcode):', result.enrichment.barcode);
+  }
+  if (result) {
+    lastAnalysis = { result, payload };
+    updateBadge(result, fetchOcrImages && !richPageData && !isGoodEnoughResult(result) ? 'refining' : 'done');
+  }
+
+  /** @type {Array<object> | undefined} */
+  const triageResults = triagePromise ? await triagePromise : undefined;
+  const clientBc = triageResults ? await detectClientBarcodeFromTriage(triageResults) : null;
+  if (clientBc) {
+    payload.clientDetectedBarcode = clientBc;
+    if (!payload.barcode) payload.barcode = clientBc;
+    // A pack barcode can complete the score from Open Food Facts, without OCR.
+    if (!isGoodEnoughResult(result)) {
+      result = (await requestAnalysis(stripImagesForQuickAnalyze(payload), false)) || result;
+    }
   }
 
   const phase1Result = result;
@@ -2732,10 +3028,12 @@ async function runAnalysis(forceRefresh) {
           payload.productImageBuffers.map((b) => amazonImageId(b.url)).filter(Boolean).join(', ')
         );
       }
-      const phase2Result = await Promise.race([
-        requestAnalysisWithRetry(payload, true),
-        new Promise((resolve) => setTimeout(() => resolve(null), 95_000)),
-      ]);
+      const onDevice = await readLabelsOnDevice(payload.productImageBuffers);
+      if (onDevice) payload.browserLabelReads = onDevice;
+      // A manual retry also makes the server re-read the label.
+      if (forceRefresh) payload.forceRefresh = true;
+      const phase2Result = await requestDeepAnalysis(payload);
+      delete payload.forceRefresh;
       if (phase2Result) {
         result = phase2Result;
         if (result?.enrichment?.offMatched) {
@@ -2752,7 +3050,7 @@ async function runAnalysis(forceRefresh) {
           );
         }
       } else {
-        console.warn('[EcoHealth] image pass timed out — keeping page-only result');
+        console.warn('[EcoHealth] label read did not finish — keeping page-only result');
         result = phase1Result;
       }
     } catch (e) {
@@ -2787,7 +3085,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     lastAnalysis.result = msg.result;
     updateBadge(msg.result);
   }
-  if (msg.type === 'FORCE_REFRESH_ANALYSIS') {
+  if (msg.type === 'FORCE_REFRESH_ANALYSIS' && isProductPage()) {
     console.info('[EcoHealth] panel refresh — re-analyzing from scratch (bypass cache)');
     updateBadge(null, 'loading');
     run({ forceRefresh: true });
@@ -2889,10 +3187,12 @@ function startLandingImageWatcher(selectors) {
           'buffers',
           freshPayload.productImageBuffers?.length ?? 0
         );
+        const onDevice = await readLabelsOnDevice(freshPayload.productImageBuffers);
+        if (onDevice) freshPayload.browserLabelReads = onDevice;
       }
 
       // Provisional: don't overwrite the panel until the quality guard accepts it.
-      const result = await requestAnalysis(freshPayload, true, false);
+      const result = await requestDeepAnalysis(freshPayload, { publish: false });
       if (result) {
         if (!shouldAcceptGalleryReanalysis(lastAnalysis.result, result)) {
           console.info(
@@ -2929,9 +3229,6 @@ function startLandingImageWatcher(selectors) {
           );
         }
         if (result.enrichment) {
-          if (result.enrichment.ocrTextPreview) {
-            console.info('[EcoHealth] OCR text preview:', result.enrichment.ocrTextPreview);
-          }
           console.info(
             '[EcoHealth] nutrition (re-analyze):',
             result.enrichment.nutritionSource,
@@ -3015,25 +3312,666 @@ function startLandingImageWatcher(selectors) {
   );
 }
 
+// --- listing.js ---
+/**
+ * Listing pages (search results, category grids): every product card on screen
+ * gets a score, so products can be compared without opening each one. Cards
+ * whose title the backend's Open Food Facts index recognises score from the
+ * title alone; for the rest, the product page is fetched in the background and
+ * scored from its text (ingredients, category, materials) by the backend's
+ * batch route. Pack images are only read (OCR) for a product page the user
+ * opens.
+ */
+const LISTING_CARD_SELECTOR =
+  'div[data-component-type="s-search-result"][data-asin], div.s-result-item[data-asin]';
+const LISTING_PAGE_PATH = /^\/(?:s|b|gp\/browse|gp\/bestsellers|gp\/new-releases)(?:\/|$)/;
+const LISTING_FETCH_CONCURRENCY = 4;
+/**
+ * Everything the scorer reads (crumbs, title, bullets, important information,
+ * product details) sits above the reviews; stopping the download there skips
+ * about a third of a 2 MB product page.
+ */
+const LISTING_PAGE_STOP_MARKER = 'id="customerReviews"';
+const LISTING_BATCH_SIZE = 8;
+const LISTING_BATCH_DELAY_MS = 300;
+/** Card titles matched per request (the batch route's limit). */
+const LISTING_MATCH_BATCH_SIZE = 24;
+/**
+ * Cards wait this long for their title match before their product page loads
+ * anyway (a sleeping backend can take a minute to answer); a later answer
+ * still spares the pages not loaded yet.
+ */
+const LISTING_MATCH_WAIT_MS = 3000;
+/** Pause background page loads this long after Amazon answers with a robot check. */
+const LISTING_THROTTLE_BACKOFF_MS = 5 * 60_000;
+
+class ListingThrottledError extends Error {}
+
+/**
+ * @typedef {{
+ *   asin: string,
+ *   els: Set<Element>,
+ *   title: string,
+ *   brand: string,
+ *   thumb: string,
+ *   url: string,
+ *   state: 'new' | 'matching' | 'waiting' | 'queued' | 'paused' | 'scoring' | 'done' | 'failed',
+ *   result?: object | null,
+ * }} ListingCard
+ */
+
+const listing = {
+  /** @type {Map<string, ListingCard>} */
+  cards: new Map(),
+  /** @type {ListingCard[]} cards waiting for their product page */
+  fetchQueue: [],
+  activeFetches: 0,
+  /** @type {object[]} payloads waiting to be sent as a batch */
+  pending: [],
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  batchTimer: undefined,
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  summaryTimer: undefined,
+  pausedUntil: 0,
+  /** @type {IntersectionObserver | null} cards are fetched once near the viewport */
+  visibility: null,
+  started: false,
+  /** Last summary sent to the panel. */
+  lastSummary: '',
+};
+
+/** @param {object} message */
+function sendRuntimeMessage(message) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(message, (response) => {
+        resolve(chrome.runtime.lastError ? null : response ?? null);
+      });
+    } catch {
+      // Extension reloaded: this content script is orphaned.
+      resolve(null);
+    }
+  });
+}
+
+function startListingMode() {
+  if (!document.querySelector(LISTING_CARD_SELECTOR) && !LISTING_PAGE_PATH.test(location.pathname)) {
+    console.info('[EcoHealth] skipped — no product listing on', location.pathname);
+    return;
+  }
+  if (!listing.started) {
+    listing.started = true;
+    console.info('[EcoHealth] listing mode — scoring product cards on screen');
+    listing.visibility = new IntersectionObserver(onListingCardsVisible, { rootMargin: '300px 0px' });
+    // Results re-render in place (filters, sort, infinite scroll).
+    let scanTimer;
+    new MutationObserver(() => {
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(scanListing, 400);
+    }).observe(document.body, { childList: true, subtree: true });
+    // A product page opened from here may have read its pack label since:
+    // Back restores this page as it was (back-forward cache), another tab
+    // leaves it open, so look again when it is shown and when a result lands.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshListingFromProductPages();
+    });
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted) refreshListingFromProductPages();
+    });
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      const productResult = Object.keys(changes).some((k) => k.startsWith('analysis:') && !k.endsWith(':index'));
+      if (area === 'local' && productResult) refreshListingFromProductPages();
+    });
+  }
+  scanListing();
+}
+
+function scanListing() {
+  /** @type {ListingCard[]} */
+  const discovered = [];
+  for (const card of listing.cards.values()) {
+    for (const el of card.els) {
+      if (el.isConnected) continue;
+      card.els.delete(el);
+      listing.visibility?.unobserve(el);
+    }
+  }
+  for (const el of document.querySelectorAll(LISTING_CARD_SELECTOR)) {
+    const asin = (el.getAttribute('data-asin') || '').toUpperCase();
+    if (!/^[A-Z0-9]{10}$/.test(asin)) continue;
+    let card = listing.cards.get(asin);
+    if (!card) {
+      card = {
+        asin,
+        els: new Set(),
+        title: listingCardTitle(el),
+        brand: listingCardBrand(el),
+        thumb: listingCardThumb(el),
+        url: listingCardUrl(el, asin),
+        state: 'new',
+      };
+      listing.cards.set(asin, card);
+      discovered.push(card);
+    }
+    if (card.els.has(el)) continue;
+    card.els.add(el);
+    if (card.state === 'waiting') listing.visibility?.observe(el);
+    renderListingCard(card);
+  }
+  if (discovered.length) loadStoredListingResults(discovered);
+  scheduleListingSummary();
+}
+
+/** @param {Element} el */
+function listingCardTitle(el) {
+  // Grid cards put the brand and the product name in separate headings.
+  const headings = [...el.querySelectorAll('h2')].map((h) => normalizeText(h.textContent));
+  const title = headings.sort((a, b) => b.length - a.length)[0] || el.querySelector('img.s-image')?.getAttribute('alt') || '';
+  return normalizeText(title).slice(0, 200);
+}
+
+/**
+ * The brand line grid cards show above the product name, if any.
+ * @param {Element} el
+ */
+function listingCardBrand(el) {
+  const headings = [...el.querySelectorAll('h2')].map((h) => normalizeText(h.textContent)).filter(Boolean);
+  if (headings.length < 2) return '';
+  const brand = headings.sort((a, b) => a.length - b.length)[0];
+  return brand.length <= 40 ? brand : '';
+}
+
+/** @param {Element} el */
+function listingCardThumb(el) {
+  const img = el.querySelector('img.s-image');
+  return img?.currentSrc || img?.getAttribute('src') || '';
+}
+
+/**
+ * The card's product page, keeping the variant (th/psc) and Amazon Fresh
+ * (almBrandId/fpw) parameters the card links with; sponsored cards link
+ * through /sspa/click?url=….
+ * @param {Element} el
+ * @param {string} asin
+ */
+function listingCardUrl(el, asin) {
+  const url = new URL(`/dp/${asin}`, location.origin);
+  try {
+    const href = new URL(el.querySelector(`a[href*="${asin}"]`)?.getAttribute('href') || '', location.origin);
+    const inner = href.searchParams.get('url');
+    const target = inner ? new URL(inner, location.origin) : href;
+    for (const param of ['th', 'psc', 'almBrandId', 'fpw']) {
+      const value = target.searchParams.get(param);
+      if (value) url.searchParams.set(param, value);
+    }
+  } catch {
+    /* plain /dp/ URL */
+  }
+  return url.href;
+}
+
+/**
+ * Cards scored before (here or on their product page) render at once.
+ * @param {ListingCard[]} cards
+ */
+async function loadStoredListingResults(cards) {
+  const response = await sendRuntimeMessage({
+    type: 'GET_LISTING_CACHE',
+    asins: cards.map((c) => c.asin),
+  });
+  const stored = response?.results || {};
+  /** @type {ListingCard[]} */
+  const unscored = [];
+  for (const card of cards) {
+    if (card.state === 'done') continue;
+    if (stored[card.asin]) {
+      card.result = stored[card.asin];
+      card.state = 'done';
+      renderListingCard(card);
+    } else {
+      unscored.push(card);
+    }
+  }
+  if (unscored.length) matchListingTitles(unscored);
+  scheduleListingSummary();
+}
+
+/**
+ * Score cards from their title alone where the backend's Open Food Facts index
+ * recognises it; the others load their product page once near the screen.
+ * @param {ListingCard[]} cards
+ */
+function matchListingTitles(cards) {
+  for (const card of cards) {
+    card.state = 'matching';
+    renderListingCard(card);
+  }
+  const release = () => {
+    for (const card of cards) {
+      if (card.state !== 'matching') continue;
+      card.state = 'waiting';
+      for (const el of card.els) listing.visibility?.observe(el);
+    }
+  };
+  const timer = setTimeout(release, LISTING_MATCH_WAIT_MS);
+  const requests = [];
+  for (let i = 0; i < cards.length; i += LISTING_MATCH_BATCH_SIZE) {
+    const payloads = cards.slice(i, i + LISTING_MATCH_BATCH_SIZE).map((card) => ({
+      retailer: 'amazon_in',
+      asin: card.asin,
+      url: card.url,
+      title: card.title,
+      brand: card.brand || undefined,
+    }));
+    const request = sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads, matchOnly: true }).then((response) => {
+      for (const { asin, result } of response?.results || []) {
+        const card = listing.cards.get(asin);
+        if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
+        settleListingCard(card, result);
+      }
+      scheduleListingSummary();
+    });
+    requests.push(request);
+  }
+  Promise.all(requests).finally(() => {
+    clearTimeout(timer);
+    release();
+  });
+}
+
+/**
+ * A card scored from elsewhere (its title, its product page) needs no page
+ * load of its own.
+ * @param {ListingCard} card
+ * @param {object} result
+ */
+function settleListingCard(card, result) {
+  for (const el of card.els) listing.visibility?.unobserve(el);
+  const queued = listing.fetchQueue.indexOf(card);
+  if (queued !== -1) listing.fetchQueue.splice(queued, 1);
+  card.result = result;
+  card.state = 'done';
+  renderListingCard(card);
+}
+
+/**
+ * Cards whose product page has been analysed since they scored take that
+ * analysis: it may have read the pack label.
+ */
+async function refreshListingFromProductPages() {
+  const cards = [...listing.cards.values()].filter((c) => [...c.els].some((el) => el.isConnected));
+  if (!cards.length) return;
+  const response = await sendRuntimeMessage({ type: 'GET_LISTING_CACHE', asins: cards.map((c) => c.asin) });
+  let updated = false;
+  for (const card of cards) {
+    const stored = response?.results?.[card.asin];
+    if (stored?._source !== 'product' || stored._storedAt === card.result?._storedAt) continue;
+    settleListingCard(card, stored);
+    updated = true;
+  }
+  if (updated) scheduleListingSummary();
+}
+
+/** @param {IntersectionObserverEntry[]} entries */
+function onListingCardsVisible(entries) {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const card = listing.cards.get((entry.target.getAttribute('data-asin') || '').toUpperCase());
+    if (!card || card.state !== 'waiting') continue;
+    for (const el of card.els) listing.visibility?.unobserve(el);
+    queueListingCard(card);
+  }
+  pumpListingFetches();
+}
+
+/** @param {ListingCard} card */
+function queueListingCard(card) {
+  card.state = Date.now() < listing.pausedUntil ? 'paused' : 'queued';
+  listing.fetchQueue.push(card);
+  renderListingCard(card);
+}
+
+function pumpListingFetches() {
+  if (Date.now() < listing.pausedUntil) return;
+  while (listing.activeFetches < LISTING_FETCH_CONCURRENCY && listing.fetchQueue.length) {
+    const card = /** @type {ListingCard} */ (listing.fetchQueue.shift());
+    listing.activeFetches++;
+    fetchListingPayload(card)
+      .then((payload) => {
+        // Matched by its title while the page loaded.
+        if (card.state === 'done') return;
+        card.state = 'scoring';
+        listing.pending.push(payload);
+        scheduleListingBatch();
+      })
+      .catch((e) => {
+        if (card.state === 'done') return;
+        if (e instanceof ListingThrottledError) {
+          pauseListingFetches(card);
+          return;
+        }
+        console.warn('[EcoHealth] listing card failed', card.asin, e?.message || e);
+        card.state = 'failed';
+        renderListingCard(card);
+        scheduleListingSummary();
+      })
+      .finally(() => {
+        listing.activeFetches--;
+        pumpListingFetches();
+      });
+  }
+}
+
+/**
+ * Read a card's product page without opening it: fetched (same origin, so the
+ * shopper's region and prices apply) and parsed, never rendered or run.
+ * @param {ListingCard} card
+ */
+async function fetchListingPayload(card) {
+  const res = await fetch(card.url, { credentials: 'include' });
+  if (res.status === 503 || res.status === 429) throw new ListingThrottledError();
+  if (!res.ok) throw new Error(`product page HTTP ${res.status}`);
+  const html = await readUntilMarker(res, LISTING_PAGE_STOP_MARKER);
+  if (html.length < 100_000 && /validateCaptcha|opfcaptcha|api-services-support@amazon/i.test(html)) {
+    throw new ListingThrottledError();
+  }
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const payload = buildPayload(await loadSelectors(), doc, res.url || card.url);
+  if (!payload?.title) throw new Error('no product data on page');
+  // Results map back by the card's ASIN, even if Amazon redirected to a variant.
+  payload.asin = card.asin;
+  return payload;
+}
+
+/**
+ * Response text up to and including `marker`; the rest of the download is
+ * cancelled. The whole body when the marker never appears.
+ * @param {Response} res
+ * @param {string} marker
+ */
+async function readUntilMarker(res, marker) {
+  if (!res.body?.getReader) return res.text();
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let html = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const from = Math.max(0, html.length - marker.length);
+    html += decoder.decode(value, { stream: true });
+    if (html.indexOf(marker, from) !== -1) {
+      reader.cancel().catch(() => {});
+      break;
+    }
+  }
+  return html;
+}
+
+/** @param {ListingCard} card the card whose page load was refused */
+function pauseListingFetches(card) {
+  if (Date.now() >= listing.pausedUntil) {
+    console.warn('[EcoHealth] Amazon is limiting background page loads — pausing listing scores');
+    listing.pausedUntil = Date.now() + LISTING_THROTTLE_BACKOFF_MS;
+    setTimeout(() => {
+      for (const c of listing.fetchQueue) c.state = 'queued';
+      listing.fetchQueue.forEach(renderListingCard);
+      pumpListingFetches();
+    }, LISTING_THROTTLE_BACKOFF_MS);
+  }
+  listing.fetchQueue.unshift(card);
+  for (const c of listing.fetchQueue) c.state = 'paused';
+  listing.fetchQueue.forEach(renderListingCard);
+}
+
+function scheduleListingBatch() {
+  clearTimeout(listing.batchTimer);
+  if (listing.pending.length >= LISTING_BATCH_SIZE) flushListingBatch();
+  else listing.batchTimer = setTimeout(flushListingBatch, LISTING_BATCH_DELAY_MS);
+}
+
+function flushListingBatch() {
+  clearTimeout(listing.batchTimer);
+  while (listing.pending.length) {
+    sendListingBatch(listing.pending.splice(0, LISTING_BATCH_SIZE));
+  }
+}
+
+/** @param {object[]} payloads */
+async function sendListingBatch(payloads) {
+  const response = await sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads });
+  const byAsin = new Map((response?.results || []).map((r) => [r.asin, r.result]));
+  for (const payload of payloads) {
+    const card = listing.cards.get(payload.asin);
+    // Its product page was analysed while this card's page was being read.
+    if (!card || card.result?._source === 'product') continue;
+    card.result = byAsin.get(payload.asin) || null;
+    card.state = card.result ? 'done' : 'failed';
+    renderListingCard(card);
+  }
+  scheduleListingSummary();
+}
+
+/** @param {object | null | undefined} result */
+function isFoodResult(result) {
+  return Boolean(result?.health) && (result.productType === 'food' || result.productType === 'ambiguous');
+}
+
+/**
+ * The comparable number for a result: health for food, eco otherwise; null
+ * when the data is too thin to rank.
+ * @param {object | null | undefined} result
+ * @returns {{ kind: 'health' | 'eco' | null, score: number | null, grade: string | null }}
+ */
+function comparableScore(result) {
+  if (!result) return { kind: null, score: null, grade: null };
+  if (isFoodResult(result)) {
+    const ok = hasReliableScoreData(result);
+    return { kind: 'health', score: ok ? result.health.total : null, grade: ok ? result.health.grade || null : null };
+  }
+  if (result.eco) {
+    const ok = !result.eco.insufficientData && result.eco.total != null;
+    return { kind: 'eco', score: ok ? result.eco.total : null, grade: ok ? result.eco.grade || null : null };
+  }
+  return { kind: null, score: null, grade: null };
+}
+
+/**
+ * Where a score's nutrition came from, for the compare list.
+ * @param {object | null | undefined} result
+ * @returns {'label' | 'off' | 'estimate' | null}
+ */
+function listingDataSource(result) {
+  const source = result?.enrichment?.nutritionSource;
+  if (source === 'label_ocr' || source === 'pack_label_partial') return 'label';
+  if (source === 'open_food_facts') return 'off';
+  if (result && (result.estimated || result.health?.estimated || result.eco?.estimated)) return 'estimate';
+  return null;
+}
+
+/** @param {ListingCard} card */
+function listingBadgeView(card) {
+  if (card.state === 'done' && card.result) {
+    const shown = displayScore(card.result);
+    const { grade } = comparableScore(card.result);
+    const r = card.result;
+    return {
+      score: shown.score,
+      band: shown.band,
+      label: `${shown.icon} ${shown.label}${grade ? ` · ${grade}` : ''}`,
+      tooltip:
+        r.message || r.health?.rationale?.[0]?.text || r.eco?.rationale?.[0]?.text || 'Open for the full breakdown',
+    };
+  }
+  if (card.state === 'failed') {
+    return { score: '↻', band: 'band-mid', label: '⚠ Tap to retry', tooltip: 'Could not score this product' };
+  }
+  if (card.state === 'paused') {
+    return {
+      score: '⏸',
+      band: 'loading',
+      label: 'Paused',
+      tooltip: 'Amazon is limiting background page loads — scoring resumes in a few minutes.',
+    };
+  }
+  return { score: '…', band: 'loading', label: 'Scoring…', tooltip: 'Reading this product’s page' };
+}
+
+/** @param {ListingCard} card */
+function renderListingCard(card) {
+  const view = listingBadgeView(card);
+  for (const el of card.els) {
+    if (!el.isConnected) continue;
+    let badge = el.querySelector('.ecohealth-card-badge');
+    if (!badge) {
+      badge = createListingBadge(card.asin);
+      const heading = el.querySelector('h2');
+      const anchor = el.querySelector('[data-cy="title-recipe"]') || heading?.closest('a') || heading;
+      if (anchor?.parentElement) anchor.insertAdjacentElement('afterend', badge);
+      else el.prepend(badge);
+    }
+    const circle = badge.querySelector('.ecohealth-score-circle');
+    const label = badge.querySelector('.ecohealth-card-label');
+    if (circle) {
+      circle.textContent = view.score;
+      circle.className = `ecohealth-score-circle ${view.band}`;
+    }
+    if (label) label.textContent = view.label;
+    badge.title = view.tooltip;
+    badge.setAttribute('aria-label', `EcoHealth ${view.label}: ${view.score}. ${view.tooltip}`);
+  }
+}
+
+/** @param {string} asin */
+function createListingBadge(asin) {
+  const badge = document.createElement('button');
+  badge.type = 'button';
+  badge.className = 'ecohealth-card-badge';
+  badge.dataset.asin = asin;
+  badge.innerHTML =
+    '<span class="ecohealth-score-circle loading">…</span><span class="ecohealth-card-label">Scoring…</span>';
+  badge.addEventListener('click', onListingBadgeClick);
+  return badge;
+}
+
+/** @param {MouseEvent} e */
+function onListingBadgeClick(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  const card = listing.cards.get(/** @type {HTMLElement} */ (e.currentTarget).dataset.asin || '');
+  if (!card) return;
+  if (card.state === 'failed') {
+    queueListingCard(card);
+    pumpListingFetches();
+    return;
+  }
+  if (card.state !== 'done' || !card.result) {
+    openPanelFromPage({ view: 'compare' });
+    return;
+  }
+  openPanelFromPage({
+    asin: card.asin,
+    result: card.result,
+    payload: { asin: card.asin, title: card.title, url: card.url },
+    view: 'detail',
+  });
+}
+
+function scheduleListingSummary() {
+  clearTimeout(listing.summaryTimer);
+  listing.summaryTimer = setTimeout(publishListingSummary, 500);
+}
+
+/** Hand the cards on screen to the side panel's compare list. */
+function publishListingSummary() {
+  const cards = [...listing.cards.values()].filter((c) => [...c.els].some((el) => el.isConnected));
+  const items = cards.map((card) => {
+    const { kind, score, grade } = comparableScore(card.result);
+    const r = card.result;
+    return {
+      asin: card.asin,
+      title: card.title,
+      thumb: card.thumb,
+      url: card.url,
+      state: card.state,
+      kind,
+      score,
+      grade,
+      estimated: Boolean(r && (r.estimated || r.health?.estimated || r.eco?.estimated)),
+      source: listingDataSource(r),
+    };
+  });
+  // Scans run after every DOM change — including this pill's own — so only
+  // publish (and touch the DOM) when something changed.
+  const signature = JSON.stringify([location.href, items]);
+  if (signature === listing.lastSummary) return;
+  listing.lastSummary = signature;
+  sendRuntimeMessage({ type: 'LISTING_UPDATE', url: location.href, items });
+
+  const scored = items.filter((i) => i.score != null).length;
+  let pill = document.getElementById('ecohealth-compare-pill');
+  if (!scored) {
+    pill?.remove();
+    return;
+  }
+  if (!pill) {
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'ecohealth-compare-pill';
+    pill.addEventListener('click', (e) => {
+      e.preventDefault();
+      openPanelFromPage({ view: 'compare' });
+    });
+    document.body.appendChild(pill);
+  }
+  const text = `🌿 Compare ${scored} scored product${scored === 1 ? '' : 's'}`;
+  if (pill.textContent !== text) pill.textContent = text;
+}
+
+/**
+ * Open the side panel. The port connect keeps this inside the click's user
+ * gesture, which chrome.sidePanel.open requires.
+ * @param {{ asin?: string, result?: object, payload?: object, view?: 'detail' | 'compare' }} detail
+ */
+function openPanelFromPage(detail) {
+  try {
+    chrome.runtime.connect({ name: 'ecohealth-open-panel' });
+  } catch (err) {
+    console.warn('[EcoHealth] panel connect', err);
+  }
+  chrome.runtime.sendMessage({ type: 'OPEN_PANEL', ...detail }, (response) => {
+    if (chrome.runtime.lastError) {
+      console.warn('[EcoHealth] open panel:', chrome.runtime.lastError.message);
+      return;
+    }
+    if (response && !response.ok) {
+      console.warn('[EcoHealth] open panel failed:', response.error);
+    }
+  });
+}
+
+function startProductMode() {
+  console.info('[EcoHealth] analyzing product page');
+  // The panel shows this product now, not the listing this tab came from.
+  listing.lastSummary = '';
+  sendRuntimeMessage({ type: 'LISTING_UPDATE', url: location.href, items: [] });
+  run();
+}
+
 function startSpaObserver() {
   if (!document.body) return;
   let lastUrl = location.href;
   const observer = new MutationObserver(() => {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
-      setTimeout(run, 800);
+      setTimeout(() => (isProductPage() ? startProductMode() : startListingMode()), 800);
     }
   });
   observer.observe(document.body, { childList: true, subtree: true });
 }
 
 function boot() {
-  if (!isProductPage()) {
-    console.info('[EcoHealth] skipped — not a product page:', location.pathname);
-    return;
-  }
-  console.info('[EcoHealth] analyzing product page');
-  run();
+  if (isProductPage()) startProductMode();
+  else startListingMode();
   startSpaObserver();
 }
 

@@ -1,0 +1,26 @@
+{
+  "name": "Urban Platter Everything & Anything Seasoning — dark-panel label OCR",
+  "asin": "B08KFH5MWT",
+  "ocrSamples": [
+    {
+      "label": "live dark-panel OCR, unhurried path: Energy/Total Fat rows unread, decimals dropped (314) — invent nothing, don't score it",
+      "text": "J I ER el)\n\nfl IR\n\nONE RNG RY\nNutrition\n\nServing size 10\n\n10 Servings perc\n\nie rece\n\ndl PLATTER Energy (kcal)\n\nTotal Fat (g)\n\nTHING no Saturated Fat(g) 0.0\n\n4THING TansFatlg) 00\n\nCholesterol (mg) 00\n\nAng 1 d Carbohydrates (g) 314\n\n(NOUS BLEND Added Sugars g) 0.0\n\nSaUOURY. Total Sugars (q) 00\n\nmare Dietary Fiber(q) 0.0\n\nb Proteln (q) 63\n\nSodium (mg) 80K\n\nJTNGY + Approximate values, %RD\nHOURS THAT on a 2000 calorie diet for a\n\nNIFDIGHES.  SEREREEs\n\nSame as Marke\n\nLX) / i + 2\n",
+      "parsers": ["table", "best"],
+      "expected": {
+        "carbs_g": [31.4, 0.1],
+        "saturated_fat_g": [0, 0.1],
+        "sugar_g": [0, 0.1]
+      },
+      "absent": ["energy_kcal", "fat_g"],
+      "labelAccepted": false
+    },
+    {
+      "label": "live dark-panel OCR, cold path: only zero rows read — serving size 10 must not become saturated/total fat",
+      "text": "\nSA eb REVI oT\nNutrition\nServing size 10 c\n10 Servings perc\n(LX) pei\nPLATTER Energy (kcal)\nHiNG and Saturated Fat g) 0.0\nTotal Fat (g)\nJTHING TansFatlg) 0.0\nNNR ICA Cholesterol (ma) 0.0",
+      "parsers": ["table", "best"],
+      "expected": {},
+      "absent": ["energy_kcal", "fat_g"],
+      "labelAccepted": false
+    }
+  ]
+}

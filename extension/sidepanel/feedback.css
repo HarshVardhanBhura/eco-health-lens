@@ -1,0 +1,112 @@
+/* "Send feedback" form in the side panel footer (feedback.js). */
+
+.feedback-open {
+  margin: 0 0 8px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.feedback-open:hover {
+  color: var(--text);
+}
+
+.feedback-section {
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.feedback-section label {
+  display: block;
+  margin: 8px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.feedback-section label:first-child {
+  margin-top: 0;
+}
+
+.feedback-section select,
+.feedback-section textarea {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.feedback-section textarea {
+  min-height: 90px;
+  resize: vertical;
+}
+
+.feedback-hint {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.feedback-section .feedback-product {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-weight: 400;
+}
+
+.feedback-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.feedback-actions button {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #f5f5f5;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.feedback-actions .feedback-send {
+  border-color: var(--good);
+  background: var(--good);
+  color: #fff;
+}
+
+.feedback-actions .feedback-send:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.feedback-status {
+  min-height: 1em;
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+
+.feedback-status[data-tone='ok'] {
+  color: var(--good);
+}
+
+.feedback-status[data-tone='error'] {
+  color: var(--bad);
+}

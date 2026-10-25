@@ -1,12 +1,23 @@
 import { extractBarcodeFromText, isValidEan13 } from '../scoring/nutritionParse.js';
+import { createMemoizedOcrWorker, memoKey, ocrMemo } from './ocrMemo.js';
+
+const ZXING_OPTIONS = {
+  tryHarder: true,
+  formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E'],
+  maxNumberOfSymbols: 2,
+};
 
 /**
  * Decode barcodes from an image buffer using zxing-wasm (real 1D decoder,
  * ~200 ms per image — far more reliable than digit OCR on bar patterns).
+ * Decodes are memoized by image bytes (see ocrMemo.js).
  * @param {Buffer} buffer
  * @returns {Promise<string[]>}
  */
 async function decodeBarcodesWithZxing(buffer) {
+  const key = memoKey('zxing', buffer, ZXING_OPTIONS);
+  const memoized = ocrMemo.get(key);
+  if (memoized) return [...memoized];
   let readBarcodes;
   try {
     ({ readBarcodes } = await import('zxing-wasm/reader'));
@@ -14,14 +25,12 @@ async function decodeBarcodesWithZxing(buffer) {
     return [];
   }
   try {
-    const results = await readBarcodes(new Blob([buffer]), {
-      tryHarder: true,
-      formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E'],
-      maxNumberOfSymbols: 2,
-    });
-    return (results || [])
+    const results = await readBarcodes(new Blob([buffer]), ZXING_OPTIONS);
+    const codes = (results || [])
       .filter((r) => r?.isValid && /^\d{8,13}$/.test(r.text || ''))
       .map((r) => r.text);
+    ocrMemo.set(key, codes);
+    return codes;
   } catch {
     return [];
   }
@@ -38,12 +47,55 @@ function isTrustedBarcode(digits) {
   // checksum-valid UPC, but still accept decoder hits — house barcodes often
   // fail retail checksum yet match OFF / pack print exactly.
   if (digits.length === 12) {
-    return isValidEan13(`0${digits}`) || /^[1-9]\d{11}$/.test(digits);
+    // Require a valid UPC-A checksum. Accepting any 12-digit zxing hit lets
+    // pack-photo noise (lot numbers, FSSAI fragments) override Amazon's UPC.
+    return isValidEan13(`0${digits}`);
   }
   // 8-digit OCR hits are usually FSSAI/licence noise on pack photos — never
   // use them for OFF lookup (real India retail EANs are 13-digit 890…).
   if (digits.length === 8) return false;
   return false;
+}
+
+/**
+ * Retail barcodes zxing finds in one image — the decoder only, without the
+ * digit-OCR fallback (too slow and noisy for background gallery scans). On a
+ * whole back-of-pack photo the barcode is often too small to decode, so the
+ * bottom of the pack, where it usually sits, is also tried enlarged.
+ * @param {Buffer} buffer
+ */
+export async function decodeTrustedBarcodes(buffer) {
+  const whole = (await decodeBarcodesWithZxing(buffer)).filter(isTrustedBarcode);
+  if (whole.length) return whole;
+  for (const region of await bottomRegions(buffer)) {
+    const codes = (await decodeBarcodesWithZxing(region)).filter(isTrustedBarcode);
+    if (codes.length) return codes;
+  }
+  return [];
+}
+
+/**
+ * Bottom half, then its right and left quarters at twice the size.
+ * @param {Buffer} buffer
+ * @returns {Promise<Buffer[]>}
+ */
+async function bottomRegions(buffer) {
+  try {
+    const sharp = (await import('sharp')).default;
+    const { width, height } = await sharp(buffer).metadata();
+    if (!width || !height || width < 200 || height < 200) return [];
+    const half = Math.floor(height / 2);
+    const crop = (left, w, scale) =>
+      sharp(buffer)
+        .extract({ left, top: half, width: w, height: height - half })
+        .resize({ width: Math.round(w * scale) })
+        .jpeg({ quality: 92 })
+        .toBuffer();
+    const quarter = Math.floor(width / 2);
+    return await Promise.all([crop(0, width, 1), crop(quarter, width - quarter, 2), crop(0, quarter, 2)]);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -122,7 +174,7 @@ export async function extractBarcodesFromBuffers(imageBuffers, options = {}) {
     if (createWorker) {
       let worker;
       try {
-        worker = await createWorker('eng');
+        worker = createMemoizedOcrWorker(() => createWorker('eng'));
         await worker.setParameters({
           tessedit_pageseg_mode: '6',
           tessedit_char_whitelist: '0123456789',
@@ -138,6 +190,13 @@ export async function extractBarcodesFromBuffers(imageBuffers, options = {}) {
           const compact = text.replace(/\D/g, '');
           for (const m of compact.match(/890\d{10}/g) || []) {
             if (isValidEan13(m)) {
+              barcodesFound.add(m);
+              if (bufImg.imageRole === 'barcode') fromBarcodeRole.add(m);
+            }
+          }
+          // Standalone 12-digit UPC tokens only (not every compact substring).
+          for (const m of text.match(/\b\d{12}\b/g) || []) {
+            if (isTrustedBarcode(m)) {
               barcodesFound.add(m);
               if (bufImg.imageRole === 'barcode') fromBarcodeRole.add(m);
             }

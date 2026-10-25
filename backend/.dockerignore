@@ -1,0 +1,11 @@
+# The image needs the server, its data files and package files only.
+node_modules
+test
+scripts
+data/cache.json
+data/cache.db*
+data/tmp-*
+*.log
+.env*
+Dockerfile
+.dockerignore

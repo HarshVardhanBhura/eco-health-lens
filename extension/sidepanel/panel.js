@@ -9,6 +9,41 @@ function $(id) {
   return document.getElementById(id);
 }
 
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/**
+ * Escape a value for an innerHTML template. Result text (ingredient and variant
+ * names, rationale) comes from the product page and pack OCR, so it must never
+ * be interpolated raw.
+ * @param {unknown} value
+ */
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+}
+
+/** Same thresholds as the page badge (content/ui/badge.js). */
+function scoreBand(score) {
+  if (score == null || Number.isNaN(Number(score))) return null;
+  const n = Number(score);
+  if (n < 40) return 'band-low';
+  if (n < 70) return 'band-mid';
+  return 'band-high';
+}
+
+/**
+ * Apply red/orange/green score coloring to match the injected page badge.
+ * @param {HTMLElement | null} el
+ * @param {number | null | undefined} score
+ * @param {{ na?: boolean }} [opts]
+ */
+function applyScoreCircleBand(el, score, opts = {}) {
+  if (!el) return;
+  el.classList.remove('band-low', 'band-mid', 'band-high');
+  if (opts.na) return;
+  const band = scoreBand(score);
+  if (band) el.classList.add(band);
+}
+
 /** @type {HTMLElement | null} */
 let activeGradePill = null;
 
@@ -87,7 +122,7 @@ function openGradePopover(anchor, type, grade, productRationale, onSeeWhy) {
   const pop = $('grade-popover');
   const title = type === 'eco' ? `Eco grade ${guide.grade}` : `Health grade ${guide.grade}`;
   $('grade-popover-title').textContent = title;
-  $('grade-popover-band').textContent = `${getBandLabel(guide.grade)} · ${guide.band.label}`;
+  $('grade-popover-band').textContent = `${getBandLabel(guide.grade, type)} · ${guide.band.label}`;
   $('grade-popover-summary').textContent = guide.summary;
 
   const oftenEl = $('grade-popover-often');
@@ -128,6 +163,7 @@ function openGradePopover(anchor, type, grade, productRationale, onSeeWhy) {
 }
 
 function hideAllSections() {
+  $('compare-section')?.classList.add('hidden');
   $('loading')?.classList.add('hidden');
   $('error')?.classList.add('hidden');
   $('low-confidence')?.classList.add('hidden');
@@ -178,22 +214,24 @@ function renderHealthBreakdown(health) {
   const sub = $('health-components');
   if (!macroEl || !sub) return;
 
+  // Every nutrient the score read: coloured where the Nutri-Score counts it,
+  // grey where it does not (carbs, total fat).
   const macros = health.components?.macros?.items || [];
   macroEl.innerHTML = '';
-  const highlightItems = macros.filter((m) => m.status === 'bad' || m.status === 'warn' || m.status === 'good');
-  const toShow = highlightItems.length ? highlightItems : macros.slice(0, 4);
 
-  for (const m of toShow) {
+  for (const m of macros) {
     const pct = Math.min(100, m.refPercent ?? 0);
     const row = document.createElement('div');
     row.className = 'macro-row';
+    const valueText =
+      m.value != null ? `${m.value}${m.unit || 'g'}` : m.value_g != null ? `${m.value_g}g` : '';
     row.innerHTML = `
       <div class="macro-name">
-        <span>${m.name}</span>
-        <span>${m.value != null ? `${m.value}${m.unit || 'g'}` : m.value_g != null ? `${m.value_g}g` : ''} ${pct ? `(${pct}% DV)` : ''}</span>
+        <span>${escapeHtml(m.name)}</span>
+        <span>${escapeHtml(valueText)} ${pct ? `(${pct}% DV)` : ''}</span>
       </div>
       <div class="bar-track">
-        <div class="bar-fill ${m.status || 'neutral'}" style="width:${pct}%"></div>
+        <div class="bar-fill ${escapeHtml(m.status || 'neutral')}" style="width:${pct}%"></div>
       </div>
     `;
     macroEl.appendChild(row);
@@ -201,17 +239,17 @@ function renderHealthBreakdown(health) {
 
   sub.innerHTML = '';
   const comp = health.components || {};
+  // Nutrition 60%, processing 25%, additives 15% of the total.
   const rows = [
-    ['Macros', comp.macros?.score],
-    ['Additives', comp.additives?.score],
+    [comp.nutriscore?.grade ? `Nutrition · Nutri-Score ${comp.nutriscore.grade}` : 'Nutrition', comp.macros?.score],
     ['Processing', comp.processing?.score],
-    ['Nutri-Score', comp.nutriscore?.score],
+    ['Additives', comp.additives?.score],
   ];
   for (const [label, score] of rows) {
     if (score == null) continue;
     const div = document.createElement('div');
     div.className = 'sub-row';
-    div.innerHTML = `<span>${label}</span><span>${score}</span>`;
+    div.innerHTML = `<span>${label}</span><span>${escapeHtml(score)}</span>`;
     sub.appendChild(div);
   }
 }
@@ -253,16 +291,17 @@ function renderVariants(variants) {
             ? 'Listing only (pack label not read)'
             : '';
     const summary = v.summaryLine || h.rationale?.[0]?.text || '';
+    const grade = escapeHtml(h.grade || '');
 
     card.innerHTML = `
       <header class="variant-card-header">
         <div class="variant-title-block">
-          <h3>${v.name}</h3>
-          <p class="variant-summary">${summary}</p>
+          <h3>${escapeHtml(v.name)}</h3>
+          <p class="variant-summary">${escapeHtml(summary)}</p>
         </div>
         <div class="variant-scores">
-          <span class="variant-score">${h.total ?? '—'}</span>
-          ${h.grade ? `<button type="button" class="grade-pill grade-pill-sm grade-${String(h.grade).toLowerCase()} variant-grade-btn" data-grade="${h.grade}">Grade ${h.grade}</button>` : ''}
+          <span class="variant-score">${escapeHtml(h.total ?? '—')}</span>
+          ${grade ? `<button type="button" class="grade-pill grade-pill-sm grade-${grade.toLowerCase()} variant-grade-btn" data-grade="${grade}">Grade ${grade}</button>` : ''}
           ${src ? `<span class="variant-src">${src}</span>` : ''}
         </div>
       </header>
@@ -274,7 +313,7 @@ function renderVariants(variants) {
     if (h.rationale?.length) {
       detailHtml += '<p class="variant-detail-title">Why this score</p><ul class="variant-rationale">';
       for (const r of h.rationale) {
-        detailHtml += `<li class="${r.type || 'neutral'}">${r.text}</li>`;
+        detailHtml += `<li class="${escapeHtml(r.type || 'neutral')}">${escapeHtml(r.text)}</li>`;
       }
       detailHtml += '</ul>';
     }
@@ -282,7 +321,7 @@ function renderVariants(variants) {
     if (flagged.length) {
       detailHtml += '<p class="variant-detail-title">Flagged ingredients</p><ul class="variant-ing-list">';
       for (const ing of flagged.slice(0, 5)) {
-        detailHtml += `<li class="ingredient-bad">${ing.text}</li>`;
+        detailHtml += `<li class="ingredient-bad">${escapeHtml(ing.text)}</li>`;
       }
       detailHtml += '</ul>';
     }
@@ -352,7 +391,7 @@ function renderFlaggedIngredients(ingredients) {
             ? 'ingredient-bad'
             : 'ingredient-neutral';
       li.className = cls;
-      li.innerHTML = `<span>${ing.text}</span>${ing.reason ? `<span class="reason">${ing.reason}</span>` : ''}`;
+      li.innerHTML = `<span>${escapeHtml(ing.text)}</span>${ing.reason ? `<span class="reason">${escapeHtml(ing.reason)}</span>` : ''}`;
       ul.appendChild(li);
     }
   };
@@ -445,12 +484,24 @@ function render(result) {
   if (result.sources?.length) sourceBits.push(`Sources: ${result.sources.join(', ')}`);
   const en = result.enrichment;
   if (en) {
-    if (en.offMatched) sourceBits.push('Open Food Facts: matched');
+    if (en.offMatched) {
+      const entry = en.offProductName ? ` (“${en.offProductName}”)` : '';
+      sourceBits.push(
+        en.offMatchedBy === 'name'
+          ? `Open Food Facts: matched by brand and name${entry} — check it's this product`
+          : `Open Food Facts: matched by barcode${entry}`
+      );
+    }
     else if (en.barcodesTried?.length)
       sourceBits.push(`Open Food Facts: no match (${en.barcodesTried.length} barcode(s) tried)`);
   }
-  if (en?.ocrRan) sourceBits.push(`Pack images OCR: ${en.ocrImageCount || 0} read`);
-  else if (en && en.nutritionSource === 'ingredient_estimate')
+  if (en?.ocrRan) {
+    sourceBits.push(
+      en.ocrOnDevice
+        ? `Pack images read on this device: ${en.ocrImageCount || 0}`
+        : `Pack images OCR: ${en.ocrImageCount || 0} read`
+    );
+  } else if (en && en.nutritionSource === 'ingredient_estimate')
     sourceBits.push('Pack images OCR: could not read label');
   if (en?.nutritionSource === 'label_ocr' && en.parsedNutrition) {
     const p = en.parsedNutrition;
@@ -459,9 +510,11 @@ function render(result) {
     if (p.sugar_g != null) bits.push(`${p.sugar_g}g sugar`);
     if (bits.length) sourceBits.push(`Label nutrition: ${bits.join(', ')}`);
   }
+  if (en?.sharedLabel) sourceBits.push('Nutrition read from this product’s pack photos');
   if (en?.bestNutritionImageId) {
     sourceBits.push(`From image: ${en.bestNutritionImageId}`);
   }
+  if (en?.offMatched) sourceBits.push('Nutrition data © Open Food Facts contributors (ODbL)');
   if (en?.autoNutritionOcr && en?.labelTableDetected !== false) {
     sourceBits.push('Nutrition: auto-read from gallery label image');
   }
@@ -482,6 +535,7 @@ function render(result) {
     healthTotal.textContent = insufficient ? '—' : String(result.health.total);
     healthTotal.classList.toggle('score-na', insufficient);
     healthTotal.classList.toggle('score-estimated', estimated);
+    applyScoreCircleBand(healthTotal, result.health.total, { na: insufficient });
 
     const labelEl = $('health-score-label');
     const hintEl = $('health-variant-hint');
@@ -518,7 +572,9 @@ function render(result) {
       if (insufficient && hintEl) {
         hintEl.classList.remove('hidden');
         hintEl.textContent = result.enrichment?.offNutritionSparse
-          ? 'Open Food Facts matched this barcode, but the record is incomplete — not enough nutrients for a comparable score.'
+          ? `Open Food Facts matched this ${
+              result.enrichment?.offMatchedBy === 'name' ? 'product by name' : 'barcode'
+            }, but the record is incomplete — not enough nutrients for a comparable score.`
           : 'Not enough nutrition or ingredient data for a reliable score on this listing.';
       } else if (isProduce && portionText && hintEl) {
         hintEl.classList.remove('hidden');
@@ -529,9 +585,12 @@ function render(result) {
           result.enrichment?.nutritionSource === 'whole_food_db' ||
           (result.enrichment?.nutritionSource === 'usda' &&
             /typical values for/i.test(result.message || ''));
+        const categoryEstimate = result.enrichment?.nutritionSource === 'category_estimate';
         hintEl.textContent = wholeFood
           ? 'Typical values for this whole food (reference data) — not this pack’s nutrition label. Treat as approximate.'
-          : 'Estimated from the ingredient list (no official nutrition table found) — treat as approximate.';
+          : categoryEstimate
+            ? 'Estimated from typical values for this product type (no pack nutrition found) — treat as approximate.'
+            : 'Estimated from the ingredient list (no official nutrition table found) — treat as approximate.';
       } else {
         hintEl?.classList.add('hidden');
       }
@@ -580,9 +639,21 @@ function render(result) {
   if (result.eco) {
     $('eco-section').classList.remove('hidden');
     const noEcoScore = result.eco.insufficientData || result.eco.total == null;
-    $('eco-total').textContent = noEcoScore ? 'N/A' : String(result.eco.total);
-    $('eco-total').classList.toggle('eco-na', noEcoScore);
+    const estimatedEco = Boolean(result.eco.estimated || result.estimated) && !noEcoScore;
+    const ecoTotal = $('eco-total');
+    ecoTotal.textContent = noEcoScore ? 'N/A' : String(result.eco.total);
+    ecoTotal.classList.toggle('eco-na', noEcoScore);
+    ecoTotal.classList.toggle('score-estimated', estimatedEco);
+    applyScoreCircleBand(ecoTotal, result.eco.total, { na: noEcoScore });
     const eg = $('eco-grade');
+    const ecoLabel = document.querySelector('#eco-section .score-label');
+    if (ecoLabel) {
+      ecoLabel.textContent = noEcoScore
+        ? 'Eco score unavailable'
+        : estimatedEco
+          ? 'Eco score (estimated)'
+          : 'Eco score';
+    }
     if (noEcoScore || !result.eco.grade) {
       eg.textContent = noEcoScore ? 'No score' : '';
       eg.classList.add('hidden');
@@ -612,6 +683,146 @@ function showError(msg) {
 
 /** @type {number | null} */
 let activePanelTabId = null;
+
+/**
+ * @typedef {{ asin: string, title: string, thumb: string, url: string, state: string,
+ *   kind: 'health' | 'eco' | null, score: number | null, grade: string | null,
+ *   estimated: boolean, source: 'label' | 'off' | 'estimate' | null }} ListingItem
+ */
+
+/** @type {{ url: string, items: ListingItem[] } | null} product cards on the panel's tab */
+let currentListing = null;
+/** @type {'detail' | 'compare'} */
+let panelView = 'detail';
+
+const AMAZON_IMAGE_URL = /^https:\/\/(?:m\.media-amazon\.com|images-[a-z]{2}\.ssl-images-amazon\.com)\//;
+
+/** @param {ListingItem} item */
+function compareRow(item, rank) {
+  const li = document.createElement('li');
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'compare-item';
+  btn.disabled = item.state !== 'done';
+
+  const rankEl = document.createElement('span');
+  rankEl.className = 'compare-rank';
+  rankEl.textContent = rank ? String(rank) : '';
+
+  const thumb = document.createElement('img');
+  thumb.className = 'compare-thumb';
+  thumb.alt = '';
+  if (AMAZON_IMAGE_URL.test(item.thumb || '')) thumb.src = item.thumb;
+
+  const text = document.createElement('span');
+  text.className = 'compare-text';
+  const title = document.createElement('span');
+  title.className = 'compare-title';
+  title.textContent = item.title || item.asin;
+  const meta = document.createElement('span');
+  meta.className = 'compare-meta';
+  meta.textContent = [
+    item.grade ? `Grade ${item.grade}` : '',
+    { label: 'pack label', off: 'Open Food Facts', estimate: '≈ estimate' }[item.source] || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  text.append(title, meta);
+
+  const score = document.createElement('span');
+  score.className = `compare-score ${scoreBand(item.score) || ''}`;
+  score.textContent =
+    item.score != null ? String(item.score) : item.state === 'done' ? '?' : item.state === 'failed' ? '!' : '…';
+
+  btn.append(rankEl, thumb, text, score);
+  btn.addEventListener('click', () => openCompareItem(item.asin));
+  li.appendChild(btn);
+  return li;
+}
+
+/**
+ * Listing pages: every product card on the page, best score first, health
+ * (food) and eco (other goods) ranked separately.
+ * @param {{ items: ListingItem[] }} listing
+ */
+function renderCompare(listing) {
+  panelView = 'compare';
+  closeGradePopover();
+  hideAllSections();
+  $('back-to-compare')?.classList.add('hidden');
+  $('open-product')?.classList.add('hidden');
+  $('refresh-analysis')?.classList.add('hidden');
+  $('product-title').textContent = 'Compare products on this page';
+  $('sources').textContent = '';
+
+  const items = listing.items || [];
+  const byScore = (a, b) => b.score - a.score;
+  const health = items.filter((i) => i.kind === 'health' && i.score != null);
+  const groups = [
+    // An estimate isn't comparable with a score from real nutrition, so the two rank apart.
+    ['Health score — from nutrition data', health.filter((i) => i.source !== 'estimate').sort(byScore), true],
+    ['Health score — estimated (≈)', health.filter((i) => i.source === 'estimate').sort(byScore), true],
+    ['Eco score — other products', items.filter((i) => i.kind === 'eco' && i.score != null).sort(byScore), true],
+    ['Not enough data to score', items.filter((i) => i.state === 'done' && i.score == null), false],
+    ['Scoring now', items.filter((i) => ['new', 'queued', 'scoring', 'paused'].includes(i.state)), false],
+    ['Not loaded yet — scroll to them on the page', items.filter((i) => i.state === 'waiting'), false],
+    ['Could not score (tap the badge on the page to retry)', items.filter((i) => i.state === 'failed'), false],
+  ];
+  const scored = items.filter((i) => i.score != null).length;
+
+  const conf = $('confidence');
+  conf.className = 'confidence';
+  conf.textContent = `${scored} of ${items.length} products scored`;
+  $('compare-note').textContent =
+    'Nutrition comes from Open Food Facts (matched by barcode or brand and name) or a pack-label read where ' +
+    'available; ≈ marks an estimate from the product page’s text. Opening a product reads its pack label.';
+
+  const container = $('compare-groups');
+  container.replaceChildren();
+  for (const [heading, list, ranked] of groups) {
+    if (!list.length) continue;
+    const group = document.createElement('section');
+    group.className = 'compare-group';
+    const h2 = document.createElement('h2');
+    h2.textContent = `${heading} (${list.length})`;
+    const ol = document.createElement('ol');
+    ol.className = 'compare-list';
+    list.forEach((item, i) => ol.appendChild(compareRow(item, ranked ? i + 1 : 0)));
+    group.append(h2, ol);
+    container.appendChild(group);
+  }
+  $('compare-section').classList.remove('hidden');
+}
+
+/**
+ * One product's full analysis; on a listing tab, with a way back to the list.
+ * @param {object} result
+ */
+function showDetail(result) {
+  panelView = 'detail';
+  setRefreshBusy(false);
+  render(result);
+  const fromListing = Boolean(currentListing?.items?.length);
+  $('back-to-compare')?.classList.toggle('hidden', !fromListing);
+  // Refresh re-analyses the tab's product page, which a listing tab doesn't have.
+  $('refresh-analysis')?.classList.toggle('hidden', fromListing);
+  const open = $('open-product');
+  const item = currentListing?.items?.find((i) => i.asin === result.asin);
+  if (open) {
+    open.classList.toggle('hidden', !fromListing || !item?.url);
+    open.onclick = () => {
+      if (activePanelTabId != null && item?.url) chrome.tabs.update(activePanelTabId, { url: item.url });
+    };
+  }
+}
+
+/** @param {string} asin */
+function openCompareItem(asin) {
+  chrome.runtime.sendMessage({ type: 'GET_LISTING_RESULT', asin }, (response) => {
+    if (chrome.runtime.lastError || !response?.result) return;
+    showDetail(response.result);
+  });
+}
 
 function setRefreshBusy(busy) {
   const btn = $('refresh-analysis');
@@ -664,7 +875,8 @@ function loadForTab(tabId) {
       showError('Could not load analysis. Open an Amazon India product page first.');
       return;
     }
-    if (!response?.result) {
+    currentListing = response?.listing?.items?.length ? response.listing : null;
+    if (!response?.result && !currentListing) {
       $('loading')?.classList.remove('hidden');
       $('loading').textContent =
         'No analysis on this tab. Open an Amazon India product page and wait for the badge.';
@@ -673,7 +885,8 @@ function loadForTab(tabId) {
     }
     chrome.runtime.sendMessage({ type: 'PANEL_CLAIM_TAB', tabId }).catch(() => {});
     setRefreshBusy(false);
-    render(response.result);
+    if (currentListing && (response.view !== 'detail' || !response.result)) renderCompare(currentListing);
+    else showDetail(response.result);
   });
 }
 
@@ -718,6 +931,12 @@ function initTabSwitchGuard() {
   });
 }
 
+function initCompareNavigation() {
+  $('back-to-compare')?.addEventListener('click', () => {
+    if (currentListing) renderCompare(currentListing);
+  });
+}
+
 function initRefreshButton() {
   $('refresh-analysis')?.addEventListener('click', () => {
     if (activePanelTabId == null) {
@@ -752,6 +971,7 @@ function initApiDevBar() {
 }
 
 initGradePopover();
+initCompareNavigation();
 initRefreshButton();
 initTabSwitchGuard();
 initApiDevBar();
@@ -765,9 +985,15 @@ chrome.runtime.onMessage.addListener((message) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'session' || activePanelTabId == null) return;
+  const listingChange = changes[`tabListing:${activePanelTabId}`];
+  if (listingChange) {
+    const listing = listingChange.newValue;
+    currentListing = listing?.items?.length ? listing : null;
+    // Cards keep scoring while the list is open.
+    if (panelView === 'compare' && currentListing) renderCompare(currentListing);
+  }
   const key = `tabAnalysis:${activePanelTabId}`;
   if (changes[key]?.newValue?.result) {
-    setRefreshBusy(false);
-    render(changes[key].newValue.result);
+    showDetail(changes[key].newValue.result);
   }
 });

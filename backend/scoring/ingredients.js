@@ -32,7 +32,8 @@ const INGREDIENT_STOP_MARKERS = [
  */
 export function sanitizeIngredientsText(text) {
   if (!text) return '';
-  let t = text.replace(/\s+/g, ' ').trim();
+  // Sellers paste HTML that Amazon shows as text ("<p>potato, …</p>").
+  let t = text.replace(/<\/?[a-z][^>]*>/gi, ' ').replace(/\s+/g, ' ').trim();
   for (const re of INGREDIENT_STOP_MARKERS) {
     const m = t.search(re);
     if (m > 15) t = t.slice(0, m).trim();
@@ -40,12 +41,15 @@ export function sanitizeIngredientsText(text) {
   return t;
 }
 
+/** Longer parts are boilerplate, unless they are a compound ingredient (see expandCompound). */
+const MAX_INGREDIENT_LENGTH = 120;
+
 /**
  * @param {string} part
  */
 function isPlausibleIngredientPart(part) {
   const t = part.trim();
-  if (t.length < 2 || t.length > 120) return false;
+  if (t.length < 2 || t.length > MAX_INGREDIENT_LENGTH) return false;
   const lower = t.toLowerCase();
   if (/^(warnings?|and directions|legal disclaimer|actual product)/i.test(lower)) return false;
   if (/recommended that you do not rely|always read labels/i.test(lower)) return false;
@@ -59,13 +63,23 @@ function isPlausibleIngredientPart(part) {
  */
 export function splitIngredients(text) {
   if (!text) return [];
-  const cleaned = sanitizeIngredientsText(text);
+  return splitTopLevel(sanitizeIngredientsText(text))
+    .flatMap(expandCompound)
+    .map((s) => normalizeIngredientToken(s))
+    .filter((s) => s.length > 1 && isPlausibleIngredientPart(s));
+}
+
+/**
+ * Split at separators outside brackets.
+ * @param {string} text
+ */
+function splitTopLevel(text) {
   /** @type {string[]} */
   const parts = [];
   let current = '';
   let depth = 0;
 
-  for (const ch of cleaned) {
+  for (const ch of text) {
     if (ch === '(' || ch === '[') depth++;
     else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
 
@@ -77,10 +91,34 @@ export function splitIngredients(text) {
     current += ch;
   }
   if (current.trim()) parts.push(current.trim());
+  return parts;
+}
 
-  return parts
-    .map((s) => normalizeIngredientToken(s))
-    .filter((s) => s.length > 1 && isPlausibleIngredientPart(s));
+/**
+ * A compound ingredient too long to keep whole — "Seasoning (spices, …,
+ * edible vegetable oil (sunflower oil, palm oil), flavour enhancers (627,
+ * 631))" — is read as its name and its own ingredients rather than dropped.
+ * @param {string} part
+ * @returns {string[]}
+ */
+function expandCompound(part) {
+  const open = part.search(/[([]/);
+  if (part.length <= MAX_INGREDIENT_LENGTH || open === -1) return [part];
+  let depth = 0;
+  let close = part.length;
+  for (let i = open; i < part.length; i++) {
+    if (part[i] === '(' || part[i] === '[') depth++;
+    else if ((part[i] === ')' || part[i] === ']') && --depth === 0) {
+      close = i;
+      break;
+    }
+  }
+  const rest = part.slice(close + 1).trim();
+  return [
+    part.slice(0, open).trim(),
+    ...splitTopLevel(part.slice(open + 1, close)).flatMap(expandCompound),
+    ...(rest ? expandCompound(rest) : []),
+  ].filter(Boolean);
 }
 
 /**
@@ -99,13 +137,53 @@ function normalizeIngredientToken(token) {
 
 /**
  * @param {string} token
+ * @param {string} alias
+ */
+function isNegatedAlias(token, alias) {
+  const a = alias.toLowerCase();
+  if (!a || !token.includes(a)) return false;
+  // "zero palm oil", "no palm oil", "free from palm oil", "without palm oil"
+  const re = new RegExp(
+    String.raw`(?:\b(?:no|zero|without|sans|0)\b|\bfree\s+(?:from|of)\b|\bw\s*/\s*o\b)\s+${a.replace(
+      /[.*+?^${}()|[\]\\]/g,
+      '\\$&'
+    )}\b`,
+    'i'
+  );
+  return re.test(token);
+}
+
+/**
+ * @param {string} token
  * @param {{ aliases: string[] }} entry
  */
 function matchesAlias(token, entry) {
+  return (
+    entry.aliases.some((a) => {
+      const alias = a.toLowerCase();
+      if (alias.length < 4) return token === alias;
+      if (!token.includes(alias)) return false;
+      if (isNegatedAlias(token, alias)) return false;
+      return true;
+    }) || matchesBareInsCode(token, entry)
+  );
+}
+
+/** Additive classes Indian labels put before bare INS codes: "Flavour enhancer (621)". */
+const ADDITIVE_CLASS_RE =
+  /\b(?:flavou?r enhancers?|colou?rs?|preservatives?|antioxidants?|emulsifiers?|stabili[sz]ers?|thickeners?|acidity regulators?|raising agents?|anti-?caking agents?|sweeteners?|humectants?)\b/;
+
+/**
+ * "colour (150d)" carries the code without its "INS"/"E" prefix; match an
+ * entry's INS code then, but only beside an additive class name.
+ * @param {string} token
+ * @param {{ aliases: string[] }} entry
+ */
+function matchesBareInsCode(token, entry) {
+  if (!ADDITIVE_CLASS_RE.test(token)) return false;
   return entry.aliases.some((a) => {
-    const alias = a.toLowerCase();
-    if (alias.length < 4) return token === alias;
-    return token.includes(alias);
+    const code = /^(?:ins|e)\s?(\d{3,4}[a-z]?)$/i.exec(a.trim())?.[1];
+    return code ? new RegExp(`(?:^|[^0-9a-z])${code}(?:[^0-9a-z]|$)`, 'i').test(token) : false;
   });
 }
 
@@ -124,17 +202,14 @@ export function parseIngredientsWithSentiment(ingredientsText) {
     let sentiment = 'neutral';
     let reason;
 
+    // One token can carry several additives ("seasoning (…, flavour enhancer
+    // (621), colour (150d))"); each is flagged once, on its first token.
     for (const red of additivesDb.red) {
-      if (red.ecoOnly) continue;
-      if (matchesAlias(raw, red)) {
-        if (flaggedIds.has(red.id)) {
-          sentiment = 'neutral';
-          break;
-        }
-        flaggedIds.add(red.id);
+      if (red.ecoOnly || flaggedIds.has(red.id) || !matchesAlias(raw, red)) continue;
+      flaggedIds.add(red.id);
+      if (sentiment !== 'bad') {
         sentiment = 'bad';
         reason = red.reason;
-        break;
       }
     }
 
@@ -166,20 +241,22 @@ export function scoreAdditives(ingredientsText) {
 
   for (const ing of ingredients) {
     if (ing.sentiment !== 'bad') continue;
-    const red = additivesDb.red.find(
-      (r) => !r.ecoOnly && r.aliases.some((a) => ing.text.toLowerCase().includes(a))
-    );
-    if (!red || seenFlagIds.has(red.id)) continue;
-    seenFlagIds.add(red.id);
+    const token = ing.text.toLowerCase();
+    for (const red of additivesDb.red) {
+      if (red.ecoOnly || seenFlagIds.has(red.id) || !matchesAlias(token, red)) continue;
+      seenFlagIds.add(red.id);
 
-    const severity = red.severity || 'medium';
-    const sevPenalty = severity === 'high' ? 18 : severity === 'medium' ? 10 : 5;
-    penalty += sevPenalty;
-    flags.push({
-      name: red.aliases[0].replace(/\b\w/g, (c) => c.toUpperCase()),
-      severity,
-      reason: ing.reason || red.reason || 'Flagged additive',
-    });
+      const severity = red.severity || 'medium';
+      // "info": worth showing, but another part of the score already counts it
+      // (palm oil through its saturated fat).
+      const sevPenalty = { high: 18, medium: 10, low: 5, info: 0 }[severity] ?? 5;
+      penalty += sevPenalty;
+      flags.push({
+        name: red.aliases[0].replace(/\b\w/g, (c) => c.toUpperCase()),
+        severity,
+        reason: red.reason || 'Flagged additive',
+      });
+    }
   }
 
   const score = Math.max(0, Math.min(100, 100 - penalty));
