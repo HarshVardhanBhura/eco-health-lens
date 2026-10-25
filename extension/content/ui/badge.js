@@ -26,6 +26,14 @@ function displayScore(result) {
     if (result.eco.insufficientData || result.eco.total == null) {
       return { score: 'N/A', band: 'loading', label: 'No eco data', icon: '?' };
     }
+    if (result.eco.estimated || result.estimated) {
+      return {
+        score: String(result.eco.total),
+        band: scoreBand(result.eco.total),
+        label: 'Estimated',
+        icon: '≈',
+      };
+    }
     return {
       score: String(result.eco.total),
       band: scoreBand(result.eco.total),

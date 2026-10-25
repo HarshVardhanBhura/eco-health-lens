@@ -1,0 +1,33 @@
+{
+  "name": "Paper Boat Swing Zesty Pomegranate Juice 1.2L (per 100ml juice OCR)",
+  "asin": "B09ZK6FNWD",
+  "url": "https://www.amazon.in/Paper-Boat-Pomegranate-Enriched-Vitamin/dp/B09ZK6FNWD",
+  "category": "Grocery & Gourmet Foods > Coffee, Tea & Beverages > Juices > Fruit Juice",
+  "title": "Paper Boat Swing Zesty Pomegranate Juice, 1.2 Litre",
+  "note": "Exercises juice-label OCR: low kcal/100ml must stay confident, sodium 40mg must not be scaled to 4 (cola 85→8.5 heuristic), and nutrition_table buffers must run before back_of_pack under the OCR budget.",
+  "ocrSamples": [
+    {
+      "label": "Amazon gallery nutrition+ingredients composite OCR",
+      "text": "INGREDIENTS: WATER, SUGAR, POMEGRANATE JUICE\nCONCENTRATE (1.9%}*, FLAVOURS (NATURE-IDENTICAL\nAND NATURAL FLAVOURING SUBSTANCES), ACIDITY\nREGULATOR (330), IODISED SALT, PRESERVATIVES (202,\n242), FOOD COLOURS (150d, 124, 122), AND VITAMIN D2\n(ERGOCALCIFEROL).\nRECONSTITUTED 10% POMEGRANATE JUICE.\nNutrition Information T\nServing size 200ml\nServings per package 6\nper 100ml %RDA per serving\nEnergy (kcal) 52.8 5.3 %\nProtein (g) 0.0\nCarbohydrate (g) 13.2\nTotal Sugars (g) 13.0\nadded sugars (g) 12.0 48 %\nTotal Fat (g) 0.0 0%\ncholesterol (mg) 0.0\nSodium (mg) 40.\n‘Added Vitamin D2 (mcg) 3.\n",
+      "expected": {
+        "energy_kcal": [52.8, 1],
+        "carbs_g": [13.2, 0.2],
+        "sugar_g": [13.0, 0.2],
+        "added_sugar_g": [12.0, 0.2],
+        "fat_g": [0, 0.1],
+        "sodium_mg": [40, 1]
+      }
+    }
+  ],
+  "liveImages": {
+    "nutrition": "https://m.media-amazon.com/images/I/713X15ae97L._SL1500_.jpg"
+  },
+  "liveExpected": {
+    "nutrition": {
+      "energy_kcal": [52.8, 3],
+      "sugar_g": [13.0, 0.5],
+      "fat_g": [0, 0.5],
+      "sodium_mg": [40, 5]
+    }
+  }
+}

@@ -47,7 +47,9 @@ function isTrustedBarcode(digits) {
   // checksum-valid UPC, but still accept decoder hits — house barcodes often
   // fail retail checksum yet match OFF / pack print exactly.
   if (digits.length === 12) {
-    return isValidEan13(`0${digits}`) || /^[1-9]\d{11}$/.test(digits);
+    // Require a valid UPC-A checksum. Accepting any 12-digit zxing hit lets
+    // pack-photo noise (lot numbers, FSSAI fragments) override Amazon's UPC.
+    return isValidEan13(`0${digits}`);
   }
   // 8-digit OCR hits are usually FSSAI/licence noise on pack photos — never
   // use them for OFF lookup (real India retail EANs are 13-digit 890…).
@@ -188,6 +190,13 @@ export async function extractBarcodesFromBuffers(imageBuffers, options = {}) {
           const compact = text.replace(/\D/g, '');
           for (const m of compact.match(/890\d{10}/g) || []) {
             if (isValidEan13(m)) {
+              barcodesFound.add(m);
+              if (bufImg.imageRole === 'barcode') fromBarcodeRole.add(m);
+            }
+          }
+          // Standalone 12-digit UPC tokens only (not every compact substring).
+          for (const m of text.match(/\b\d{12}\b/g) || []) {
+            if (isTrustedBarcode(m)) {
               barcodesFound.add(m);
               if (bufImg.imageRole === 'barcode') fromBarcodeRole.add(m);
             }

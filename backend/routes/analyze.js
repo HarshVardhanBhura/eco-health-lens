@@ -8,6 +8,10 @@ import { mergeProductData } from '../services/merge.js';
 import { detectProductType } from '../scoring/detectProductType.js';
 import { detectProduce, applyProduceNutrition } from '../scoring/produce.js';
 import { detectWholeFood, applyWholeFoodNutrition } from '../scoring/wholeFoods.js';
+import {
+  detectCategoryHealth,
+  applyCategoryHealthNutrition,
+} from '../scoring/categoryHealth.js';
 import { fetchProduceNutrition } from '../services/usdaFdc.js';
 import { scoreAdditives, parseIngredientsWithSentiment } from '../scoring/ingredients.js';
 import { buildHealthScore } from '../scoring/health.js';
@@ -192,15 +196,25 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
   let offHit = barcodesToTry.length ? await fetchFirstByBarcodes(barcodesToTry) : null;
 
   // Fast barcode scan from pack photos BEFORE heavy nutrition-table OCR.
-  // Pack EANs override a page-text barcode that missed OFF (related-SKU noise).
+  // Strong retail EANs/UPCs from pack photos may override a page barcode;
+  // weak/noisy pack hits must not displace a labeled Amazon UPC/EAN.
   if (likelyFood && hasBuffers && !skipHeavyOcr && !produce.isProduce) {
     const quickScan = await extractBarcodesFromBuffers(payload.productImageBuffers, {
       maxImages: 8,
     });
     const packCodes = [quickScan.barcode, ...(quickScan.barcodes || [])].filter(Boolean);
-    if (packCodes.length) {
-      // Pack-decoded codes first so OFF lookup prefers the EAN on the listing's photos.
-      barcodesToTry = [...new Set([...packCodes, ...barcodesToTry])];
+    const isStrongRetailCode = (code) => {
+      if (!code) return false;
+      if (code.length === 13 && isValidEan13(code)) return true;
+      if (code.length === 12 && isValidEan13(`0${code}`)) return true;
+      return false;
+    };
+    const strongPack = packCodes.filter(isStrongRetailCode);
+    if (strongPack.length) {
+      barcodesToTry = [...new Set([...strongPack, ...barcodesToTry])];
+      offHit = await fetchFirstByBarcodes(barcodesToTry);
+    } else if (packCodes.length && !barcodesToTry.length) {
+      barcodesToTry = [...new Set(packCodes)];
       offHit = await fetchFirstByBarcodes(barcodesToTry);
     } else if (!offHit && barcodesToTry.length) {
       // Keep prior page/client OFF miss as-is.
@@ -293,12 +307,12 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
 
   if (runImageOcr && (payload.productImages?.length || hasBuffers)) {
     const ocrBudgetMs = payload.ocrSelectedOnly
-      ? 30_000
+      ? 18_000
       : hasBuffers && payload.autoNutritionOcr
-        ? 70_000
+        ? 22_000
         : offHit
-          ? 18_000
-          : 45_000;
+          ? 12_000
+          : 18_000;
     const fullOcr = await extractFromProductImages(payload.productImages || [], {
       selectedImageUrl: payload.selectedImageUrl,
       imageBuffers: payload.productImageBuffers,
@@ -377,6 +391,20 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     }
   }
 
+  // Packaged grocery with no label / OFF / ingredient macros: typical category
+  // profile (instant noodles, chips, …) so we still publish a low-confidence score.
+  // Do NOT overwrite a partial OCR/OFF read — only fill a near-empty nutrition gap.
+  if (
+    !merged.isFreshProduce &&
+    !merged.isWholeFoodReference &&
+    !hasCoreNutritionForScore(merged.nutrition) &&
+    !merged.nutritionInferred &&
+    nutritionFieldCount(merged.nutrition) < 2
+  ) {
+    const cat = detectCategoryHealth(merged);
+    if (cat) applyCategoryHealthNutrition(merged, cat, sources);
+  }
+
   const productType = merged.isFreshProduce ? 'food' : detectProductType(merged);
   const confidence = merged.isFreshProduce
     ? merged.produceNutritionSource === 'usda'
@@ -384,7 +412,9 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
       : 'high'
     : merged.isWholeFoodReference
       ? 'medium'
-      : computeConfidence(merged, sources);
+      : merged.categoryHealthEstimate
+        ? 'low'
+        : computeConfidence(merged, sources);
   const labelNutritionConfident =
     Boolean(merged.nutrition?._fromImage) ||
     isConfidentLabelNutrition(merged.nutrition, imageData?.text || '');
@@ -459,9 +489,17 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     result.eco = buildEcoScore(merged);
   }
 
+  if (result.eco?.estimated) {
+    result.estimated = true;
+    result.confidence = 'low';
+  }
+
   if (productType === 'non_food' && result.eco?.insufficientData) {
     result.message =
       'No reliable eco rating — material or fabric composition was not found on this listing (e.g. Material / Fabric field).';
+  } else if (productType === 'non_food' && result.eco?.estimated) {
+    result.message =
+      'Estimated eco score from product type (no material list on this page). Low confidence — not a materials rating.';
   } else if (merged.isFreshProduce && !result.variants?.length) {
     const kind =
       merged.produceType === 'fruit'
@@ -528,6 +566,14 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     result.message = `No pack nutrition table found — scored using typical values for ${foodName} from ${src} (varies by brand and processing). Not this pack’s label.`;
   } else if (
     (productType === 'food' || productType === 'ambiguous') &&
+    merged.categoryHealthEstimate &&
+    !result.variants?.length
+  ) {
+    result.message = `Estimated from typical values for ${
+      merged.categoryHealthName || 'this product type'
+    } (no pack nutrition found). Low confidence — not this pack’s label.`;
+  } else if (
+    (productType === 'food' || productType === 'ambiguous') &&
     merged.nutritionInferred &&
     !result.variants?.length
   ) {
@@ -549,6 +595,7 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     productType === 'non_food' &&
     result.eco &&
     !result.eco.insufficientData &&
+    !result.eco.estimated &&
     result.eco.total != null
   ) {
     result.message =
@@ -631,6 +678,8 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
       ? merged.produceNutritionSource || 'produce_db'
       : merged.isWholeFoodReference
         ? merged.wholeFoodNutritionSource || 'whole_food_db'
+      : merged.categoryHealthEstimate
+        ? 'category_estimate'
       : merged.labelOverOff
         ? 'label_ocr'
       : sources.includes('open_food_facts')
@@ -668,7 +717,10 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
   // are instant instead of re-running the full OCR pipeline, while still being
   // re-checked within hours (and bypassable via the badge retry / image click).
   const weakResult =
-    merged.nutritionInferred || confidence === 'low' || Boolean(result.health?.insufficientData);
+    merged.nutritionInferred ||
+    confidence === 'low' ||
+    Boolean(result.health?.insufficientData) ||
+    Boolean(result.eco?.estimated);
   if (strongResult) {
     setCached(key, result);
   } else if (weakResult) {

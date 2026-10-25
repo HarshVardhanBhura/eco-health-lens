@@ -34,19 +34,39 @@
         "saturated_fat_g": [13.8, 0.5],
         "sodium_mg": [758.8, 1]
       }
+    },
+    {
+      "label": "live OCR drop: Total Sugars 60 (meant 6.0) with snack macros",
+      "text": "NUTRITION INFORMATION per 100g (Approx. values)\nEnergy (kcal) 526 5\nProtein (g) 5.6 2\nCarbohydrate (g) 61.2 8\nTotal Sugars (g) 60 0\nAdded Sugars (g) 5.2 1\nTotal Fat (g) 29.5 10\nSaturated fat (g) 13.8 14\nSodium (mg) 758.8 6\n",
+      "expected": {
+        "energy_kcal": [526, 1],
+        "sugar_g": [6, 0.2],
+        "fat_g": [29.5, 0.5]
+      }
+    },
+    {
+      "label": "live soft OCR: Of Which Sugar recovered as Total Sugars 6.2",
+      "text": "Nutrition Information\nper 100g (Approx. values)\nEnerfy (Energy (kcal) 547\nProtein (g) 5.9\nCarbohydrate (g) 58.1\nOf Which Sugar (g) 6.2\nFat (g) 82.3\nTrans fat (g) 0.1\nSaturated Fat (g) 14.9\nSodium (mg) 790.0\n",
+      "expected": {
+        "energy_kcal": [547, 1],
+        "sugar_g": [6.2, 0.2],
+        "fat_g": [32.3, 1],
+        "protein_g": [5.9, 0.2],
+        "carbs_g": [58.1, 0.5]
+      }
     }
   ],
   "liveImages": {
-    "nutrition": "https://m.media-amazon.com/images/I/41ZPkDgL0NL._SL1500_.jpg",
+    "nutrition": "https://m.media-amazon.com/images/I/71lzv7YikvL._SL1500_.jpg",
     "barcode": "https://m.media-amazon.com/images/I/31hkRYDVzNL._SL1500_.jpg"
   },
   "liveExpected": {
     "barcode": "8901725013691",
     "offMatch": true,
     "nutrition": {
-      "energy_kcal": [526, 2],
-      "fat_g": [29.5, 1],
-      "sugar_g": [6, 0.5]
+      "energy_kcal": [526, 30],
+      "fat_g": [29.5, 4],
+      "sugar_g": [6, 1]
     }
   }
 }

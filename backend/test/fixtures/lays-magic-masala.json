@@ -39,6 +39,17 @@
         "sugar_g": [1.8, 0.2],
         "fat_g": [33.8, 0.5]
       }
+    },
+    {
+      "label": "live pale-slide OCR: mangled labels irate/ugars + bare 332g",
+      "text": "3 Per100 g %RDA Per Serve\n546 kcal 5%\n69g\nirate 5499\nugars 11g\nled Sugars 07g 03%\n332g 10%\n149g? 14%\nFat 01g 1%\n663 mg 7%\n",
+      "expected": {
+        "energy_kcal": [546, 1],
+        "protein_g": [6.9, 0.3],
+        "carbs_g": [54.9, 1],
+        "sugar_g": [1.1, 0.2],
+        "fat_g": [33.2, 0.5]
+      }
     }
   ],
   "liveImages": {

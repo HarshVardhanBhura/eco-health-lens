@@ -16,17 +16,44 @@ export function normalizeOcrText(text) {
     // Repair common table-row label distortions before value extraction.
     .replace(/\bcar[a-z]{2,10}hydrate\b/gi, 'Carbohydrate')
     .replace(/\bcar(?:gonydrate|conydate|vomydate)\b/gi, 'Carbohydrate')
+    // Pale-slide OCR often keeps only the tail of "Carbohydrate".
+    .replace(/\birate\b/gi, 'Carbohydrate')
+    .replace(/\bcarbohy?\b(?!\w)/gi, 'Carbohydrate')
+    .replace(/\bbrates\b/gi, 'Carbohydrates')
+    .replace(/\bugars\b|\bsugas\b/gi, 'Sugars')
     .replace(/\btot[ea]l\s+sugars?\b/gi, 'Total Sugars')
+    .replace(/\bof\s*which\s*sugars?\b/gi, 'Total Sugars')
     .replace(/\bto[dtel]{1,4}\s+fa[tl]\b/gi, 'Total Fat')
     .replace(/\bso[lt]rated\s+fa[tl]\b/gi, 'Saturated Fat')
+    // Soft-drink / zero rows: OCR reads "0g" as "Og" (letter O).
+    .replace(
+      /\b((?:total\s*)?fat|protein|saturat\w*\s*fat|trans\s*fat)\b([^\n]{0,12}?)\bO(?=\s*g\b|\s*%|\s*$)/gim,
+      (_, name, mid) => `${name}${mid}0`
+    )
+    // Marketing slides drop the "Total Fat" label: after sugars, "332g 10%".
+    .replace(
+      /((?:total\s*)?sugars?[^\n]{0,40}\n)(\s*)(\d{3})\s*g?\s+(\d{1,2})\s*%/gi,
+      '$1$2Total Fat $3g $4%'
+    )
+    // Orphaned protein after Energy on pale slides: "546 kcal\n69g".
+    .replace(
+      /(energy[^\n]{0,40}\n)(\s*)(\d{2,3})\s*g\b(?!\s*(?:protein|carb|fat|sugar))/gi,
+      (_, head, sp, num) => `${head}${sp}Protein ${num}g`
+    )
     // "(g)" unit tokens OCR as "(9)", "(6)", "{g)", "[q]" etc. — normalize so
     // row regexes match and the stray digit doesn't pollute the row's numbers.
     .replace(/(^|[^\d])[({[]\s*[g9q6]\s*[)}\]]/gi, '$1(g)')
     // Trailing unit "g" after a nutrient value is often read as "9" before a
     // % RDA column: "Total Fat 2g 1%" → "Total Fat 29 1%", "0.3g 1%" → "0.39 1%".
-    // Only rewrite when a percent follows — avoid touching "Carbohydrate 612".
+    // Require whitespace after the glued unit so values like 897 / 694 stay intact.
     .replace(
-      /\b((?:total\s*)?fat|saturat\w*\s*fat|trans\s*fat|protein|total\s*sugars?|added\s*sugars?|dietary\s*fib(?:re|er)|fib(?:re|er)|sodium)\b([^\n%]{0,40}?)(\d{1,3}(?:\.\d+)?)9(?=\s*\d{1,3}\s*%)/gim,
+      /\b((?:total\s*)?fat|saturat\w*\s*fat|trans\s*fat|protein|total\s*sugars?|added\s*sugars?|dietary\s*fib(?:re|er)|fib(?:re|er)|sodium)\b([^\n%]{0,40}?)(\d{1,3}(?:\.\d+)?)9(?=\s+\d{1,3}(?:\.\d+)?\s*%)/gim,
+      (_, name, mid, num) => `${name}${mid}${num}g`
+    )
+    // Soft-drink panels often drop the % sign: "Added Sugars 10.69 42.4".
+    // Only rewrite one-decimal values (X.Y9) when whitespace follows — never 897/694.
+    .replace(
+      /\b((?:total\s*)?sugars?|added\s*sugars?|carbohydrate|total\s*fat)\b([^\n%]{0,40}?)(\d{1,2}\.\d)9(?=\s+\d{1,3}(?:\.\d+)?(?:\s|$))/gim,
       (_, name, mid, num) => `${name}${mid}${num}g`
     )
     // "Protein 759" / "Protein 75g" with no % column — trailing 9 is the unit.
@@ -36,7 +63,7 @@ export function normalizeOcrText(text) {
     // Remove only the final OCR'd unit digit here; decimal restoration is
     // handled later using per-100g bounds and cross-row consistency.
     .replace(
-      /\b(carbohydrate|total\s+sugars?|added\s+sugars?|total\s+fat|saturated\s+fat|trans\s+fat)\b([^\n\d]{0,24}?)(\d{2,4}|\d{1,2}\.\d)9(?=\s*$|\s*[|])/gim,
+      /\b(carbohydrate|total\s+sugars?|added\s+sugars?|total\s+fat|saturated\s+fat|trans\s+fat)\b([^\n\d]{0,24}?)(\d{2,4}|\d{1,2}\.\d)9(?=\s*$|\s*[-–—|])/gim,
       '$1$2$3g'
     )
     // Standalone leading-zero integers are dropped decimals: "015" was 0.15,
@@ -45,9 +72,71 @@ export function normalizeOcrText(text) {
     // Short/garbled Energy row labels are common beside dense table borders.
     // Restrict the repair to a following three-digit value to avoid changing
     // ordinary words elsewhere on the package.
-    .replace(/\b(?:ene|enery|enerqy)\s+(?=\d{3}(?:\.\d+)?\b)/gi, 'Energy ')
-    // Pack OCR misreads of the sodium row ("Sodum", "Sodlum").
-    .replace(/\bsod[l1]?um\b/gi, 'Sodium')
+    .replace(/\b(?:ene|enery|enerqy|meneroy|eneroy)\s*(?=\(?\s*kc|\d{3})/gi, 'Energy ')
+    .replace(/\(\s*kc(?:al)?\s*\)/gi, '(kcal)')
+    // Brand slides often OCR "Energy (kcal)" as bare "kcal)" with the decimal
+    // point dropped: "kcal) 47047 31522 1576" → Energy (kcal) 470.47 315.22 …
+    .replace(
+      /\b(?:energy\s*)?\(?\s*kcal\s*\)?\s+(\d{5})\s+(\d{5})(?:\s+(\d{3,5}))?/gi,
+      (_, a, b, c) => {
+        const per100 = (Number(a) / 100).toFixed(2);
+        const serve = (Number(b) / 100).toFixed(2);
+        const rda = c ? (Number(c) / 100).toFixed(2) : '';
+        return `Energy (kcal) ${per100} ${serve}${rda ? ` ${rda}` : ''}`;
+      }
+    )
+    // Only rewrite bare "kcal)" leftovers — not ones already expanded above.
+    .replace(/(?<!Energy \()kcal\)/gi, 'Energy (kcal)')
+    // Brand panels often drop the leading "c": "kal) 47047 315.22 15.76".
+    .replace(/\bkal\)/gi, 'Energy (kcal)')
+    .replace(
+      /\b(?:energy\s*)?\(?\s*kcal\s*\)?\s+(\d{5})\s+(\d{3}(?:\.\d+)?)/gi,
+      (_, a, b) => {
+        const per100 = (Number(a) / 100).toFixed(2);
+        return `Energy (kcal) ${per100} ${b}`;
+      }
+    )
+    // Garbled "Nutritional Information" headers on red/white brand panels.
+    .replace(/\b\w{0,4}tio[nm]al\s*inf(?:ormation|ormatio[nm])\b/gi, 'Nutritional Information')
+    // Total Fat row often loses its label on red brand panels: after Fiber,
+    // a bare "(g) 1879 1259" / "(0) 1879" is the fat row with dropped decimals.
+    .replace(
+      /(fib(?:re|er)[^\n]*\n)\s*\([g0]\)\s+(\d{3,5})\s+(\d{3,5})/gi,
+      (_, fib, a, b) => `${fib}Total Fat (g) ${a} ${b}`
+    )
+    .replace(/\btoulfat\b|\bmofalfal\b|\bjotal\s*fat\b|\b[jt]otal\s*fat\b|\bg[ao]l\s*fa[tl]\b/gi, 'Total Fat')
+    .replace(/\b(?:e?s[ao]lurated|woluated|satur?ated)\s*fa[tl]\b|\bed\s*fa[tf]\b/gi, 'Saturated Fat')
+    .replace(/\b(?:bo)?dun\b|\bdum\b|\bbodum\b|\bsodun\b|\bsod[l1]?um\b|\bsodium\b/gi, 'Sodium')
+    // "Total Fat (g) B89 1259" — leading "18." collapses to a B glyph.
+    .replace(
+      /\b(total\s*fat|saturated\s*fat)\b([^\n\d]{0,20}?)B(\d{2})(?=\s|$|\d)/gi,
+      (_, name, mid, rest) => `${name}${mid}18.${rest}`
+    )
+    .replace(/\bdietary\s*f[il1]ber|\bbilary\s*fiber|\bfber\b/gi, 'Dietary Fiber')
+    // Protein row sometimes OCRs as "0) 912 6.11" (lost "Protein (g) 9.12").
+    // Only rewrite when the glued three-digit value looks like x.yy protein (4.00–15.00).
+    .replace(
+      /(Energy\s*\(kcal\)[^\n]*\n)\s*\d?\)\s*(\d{3})\s+/gi,
+      (full, energy, a) => {
+        const n = Number(a);
+        if (n < 400 || n > 999) return full;
+        return `${energy}Protein (g) ${(n / 100).toFixed(2)} `;
+      }
+    )
+    // Brand-panel OCR: "q) 912 61" right under Energy (lost "Protein (g)").
+    .replace(
+      /(Energy\s*\(kcal\)[^\n]*\n)\s*[a-z]?\)\s*(\d{3})\s+(\d{2,3})/gi,
+      (full, energy, a, b) => {
+        const n = Number(a);
+        if (n < 400 || n > 999) return full;
+        return `${energy}Protein (g) ${(n / 100).toFixed(2)} ${b} `;
+      }
+    )
+    // Trailing bare "mg) 122332 …" sodium row (lost "Sodium" label).
+    .replace(
+      /(?:^|\n)\s*mg\)\s+(\d{5,6})\s+/gim,
+      '\nSodium (mg) $1 '
+    )
     .replace(/([Ee]nergy)\s+([\d.]+)/g, '$1: $2')
     // Serve-size headers pollute macro parses ("Protein" bleed from "20g").
     .replace(/serve\s*size\s*[:\-]?\s*\d+\s*g\**/gi, ' ')
@@ -89,7 +178,7 @@ const PER_100G_LIMITS = {
   added_sugar_g: { min: 0, max: 50 },
   fiber_g: { min: 0, max: 30 },
   salt_g: { min: 0, max: 15 },
-  sodium_mg: { min: 0, max: 5000 },
+  sodium_mg: { min: 0, max: 15000 },
 };
 
 /**
@@ -115,6 +204,20 @@ const PHYSICAL_PER_100G_LIMITS = {
 
 /** Soft drinks / juices are labelled per 100 ml — energy is typically far below snack bands. */
 const PER_100ML_ENERGY = { min: 0, max: 150 };
+
+/**
+ * True when the OCR text looks like a liquid nutrition panel (ml basis), not a
+ * solid snack table. Generic cues only — never brand/ASIN specific.
+ * @param {string} text
+ */
+export function looksLikeBeverageLabel(text) {
+  const t = text || '';
+  if (/per\s*100\s*ml\b/i.test(t)) return true;
+  if (/serving[=:\s]*\d+(?:\.\d+)?\s*ml\b/i.test(t)) return true;
+  if (/\b\d+(?:\.\d+)?\s*ml\b/i.test(t) && /nutrition\s*facts/i.test(t)) return true;
+  if (/carbonated\s+water/i.test(t) && /nutrition/i.test(t)) return true;
+  return false;
+}
 
 /**
  * @param {string} key
@@ -235,9 +338,10 @@ export function estimateKcalFromMacros(nutrition) {
   const p = Number(nutrition.protein_g) || 0;
   const c = Number(nutrition.carbs_g) || 0;
   const f = Number(nutrition.fat_g) || 0;
-  const s = Number(nutrition.sugar_g) || 0;
+  // Do NOT add sugar on top of carbs — label carbs already include sugars.
+  // Double-counting inflated Atwater (Maggi sugar OCR 18 → fake ~456 kcal).
   if (p + c + f < 8) return null;
-  return Math.round(p * 4 + c * 4 + f * 9 + s * 4);
+  return Math.round(p * 4 + c * 4 + f * 9);
 }
 
 /**
@@ -268,6 +372,21 @@ function pickBestEnergyKcal(candidates, nutrition) {
   const highFatBand = uniq.filter((n) => n > 470 && n <= 600);
 
   if (inLabelBand.length && gdaBand.length) {
+    // Fried noodles / high-fat snacks: prefer the higher per-100g band when
+    // macros support it. The Maggi-oriented lower band used to win whenever
+    // OCR also saw a digit-slip ~410 next to a real ~470.
+    const fat = Number(nutrition?.fat_g);
+    const carbs = Number(nutrition?.carbs_g);
+    if (
+      (Number.isFinite(fat) && fat >= 15) ||
+      (Number.isFinite(carbs) && carbs >= 55 && Number.isFinite(fat) && fat >= 12)
+    ) {
+      return gdaBand.length === 1
+        ? gdaBand[0]
+        : gdaBand.reduce((a, b) =>
+            est != null && Math.abs(a - est) <= Math.abs(b - est) ? a : b
+          );
+    }
     return inLabelBand.length === 1
       ? inLabelBand[0]
       : inLabelBand.reduce((a, b) =>
@@ -348,7 +467,9 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
   // "12.0" is a column value, never a whole-number % RDA (see writtenDecimals).
   const isLikelyRda = (n) => !written.has(n) && isLikelyRdaPercent(n, key);
   const isDecimal = (n) => hasMacroDecimal(n) || written.has(n);
-  const decimals = nums.filter((n) => isDecimal(n) && inRange(key, n));
+  const beverage = String(ctx.per || '').toLowerCase().includes('ml');
+  const rangeOpts = { beverage };
+  const decimals = nums.filter((n) => isDecimal(n) && inRange(key, n, rangeOpts));
 
   // FSSAI 3-column rows put per-100g first, and OCR often drops its decimal
   // point (13.8 → 138, 61.2 → 612, 8.2 → 82, 738.4 → 7384). When the first
@@ -356,6 +477,8 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
   // excluded: its label values (0.1) lose two decimal places (→ "01"), not one.
   // Protein 694 (meant 6.9) must use /100 — generic /10 would yield 69.4 and
   // then get wiped by the macro-sum sanitizer.
+  // Sodium with two decimals (1223.32 → 122332) must NOT take this /10 path
+  // (12233.2 is still "in range" of the 15000mg ceiling).
   if (key === 'protein_g') {
     const first = nums[0];
     if (first != null && Number.isInteger(first) && first >= 400 && first <= 999) {
@@ -363,7 +486,7 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
       if (scaled >= 3 && scaled <= 15 && inRange(key, scaled)) return scaled;
     }
   }
-  if (key !== 'energy_kcal' && key !== 'trans_fat_g') {
+  if (key !== 'energy_kcal' && key !== 'trans_fat_g' && key !== 'sodium_mg') {
     const first = nums[0];
     if (
       Number.isInteger(first) &&
@@ -394,9 +517,51 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
   }
 
   if (key === 'energy_kcal') {
-    const kcals = nums.filter((n) => n >= 300 && n <= 600);
-    if (!kcals.length) return nums.find((n) => inRange(key, n)) ?? null;
+    // Indian brand panels print two decimals (470.47) that OCR glues into
+    // five-digit integers (47047). Restore before the 300–600 band filter.
+    const repaired = nums.map((n) => {
+      if (!Number.isInteger(n)) return n;
+      if (n >= 15000 && n <= 60000) {
+        const scaled = scaleDroppedDecimal(n, 2);
+        return scaled >= 150 && scaled <= 600 ? scaled : n;
+      }
+      if (n >= 1500 && n <= 6000) {
+        const scaled = scaleDroppedDecimal(n, 1);
+        return scaled >= 150 && scaled <= 600 ? scaled : n;
+      }
+      return n;
+    });
+    // Soft-drink / juice panels are labelled per 100 ml — accept the low band
+    // (e.g. 42–50 kcal) instead of forcing snack energy ranges.
+    if (beverage) {
+      const drink = repaired.filter((n) => inRange(key, n, rangeOpts));
+      if (drink.length) return drink[0];
+    }
+    const kcals = repaired.filter((n) => n >= 300 && n <= 600);
+    if (!kcals.length) {
+      // Seasonings / light foods often print 150–299 kcal/100g. Prefer the
+      // first in-range value so serve-column near-misses (176 → 175) don't win.
+      const low = repaired.filter((n) => n >= 150 && n < 300);
+      if (low.length) return low[0];
+      return repaired.find((n) => inRange(key, n, rangeOpts)) ?? null;
+    }
     const est = estimateKcalFromMacros(ctx);
+    // FSSAI tables print per-100g first. For fried noodles / high-fat snacks the
+    // first column is usually 450–520; don't let Atwater (built from a partial
+    // fat read) pull toward the Maggi-like serve/digit-slip band (300–430).
+    if (kcals.length > 1) {
+      const first = kcals[0];
+      const fat = Number(ctx.fat_g);
+      const carbs = Number(ctx.carbs_g);
+      if (
+        first >= 450 &&
+        first <= 560 &&
+        ((Number.isFinite(fat) && fat >= 12) ||
+          (Number.isFinite(carbs) && carbs >= 50))
+      ) {
+        return first;
+      }
+    }
     if (kcals.length > 1 && Number(ctx.fat_g) >= 20) {
       const band = kcals.filter((n) => n >= 480 && n <= 560);
       if (band.length > 1) return Math.min(...band);
@@ -406,18 +571,90 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
         Math.abs(a - est) <= Math.abs(b - est) ? a : b
       );
     }
+    // Per-100g is the first column on FSSAI tables (serve comes second).
     return kcals[0];
   }
 
   if (key === 'sodium_mg') {
-    const mg = nums.filter((n) => n >= 200 && n <= 2500);
+    // Prefer the first column (per 100g). Seasonings can exceed 2500 mg/100g,
+    // and dual-column rows often list serve sodium next (8013 → 801.3).
+    // Snack OCR also drops the decimal (738.4 → 7384) — only trust a raw
+    // 4-digit integer when a ~1/10 serve companion proves it is real, or when
+    // OCR duplicated the same high value (8013 | 8013).
+    // Brand panels with two decimals: 1223.32 → 122332.
+    const first = nums[0];
+    // Soft drinks: tiny sodium often loses its decimal (8.5 → 85). Only scale
+    // two-digit values in the 50–199 band — real juice sodium like 40 mg must
+    // not become 4 mg (Paper Boat / similar FSSAI panels).
+    if (
+      beverage &&
+      first != null &&
+      Number.isInteger(first) &&
+      first >= 50 &&
+      first <= 199 &&
+      inRange(key, first / 10, rangeOpts)
+    ) {
+      return Math.round((first / 10) * 10) / 10;
+    }
+    // Five-digit sodium with one dropped decimal: 1223.2 → 12232.
+    if (
+      first != null &&
+      Number.isInteger(first) &&
+      first >= 10000 &&
+      first <= 49999
+    ) {
+      const scaled = Math.round((first / 10) * 10) / 10;
+      if (inRange(key, scaled) && scaled >= 200 && scaled <= 4000) return scaled;
+    }
+    if (
+      first != null &&
+      Number.isInteger(first) &&
+      first >= 50000 &&
+      first <= 999999
+    ) {
+      // Explicit /100 — scaleDroppedDecimal(places=2) is only reliable for
+      // 3–4 digit glued decimals (694 → 6.9), not six-digit sodium.
+      const scaled = Math.round((first / 100) * 10) / 10;
+      if (inRange(key, scaled)) return scaled;
+    }
+    const mg = nums.filter((n) => n >= 50 && n <= 15000 && inRange(key, n));
+    if (mg.length >= 2) {
+      const [a, b] = mg;
+      if (Math.abs(a / b - 10) < 1.5 || Math.abs(b / a - 10) < 1.5) {
+        return Math.max(a, b);
+      }
+      // Same high value twice (serve column misread as per-100g again).
+      if (a >= 3000 && Math.abs(a - b) < 1) return a;
+    }
+    if (
+      first != null &&
+      Number.isInteger(first) &&
+      first >= 2000 &&
+      first <= 9999 &&
+      // Only repair dropped decimals when there is no corroborating high value.
+      !mg.some((n) => n >= 3000 && Math.abs(n - first) < 1 && n !== first) &&
+      mg.filter((n) => n >= 3000).length < 2 &&
+      inRange(key, scaleDroppedDecimal(first, 1))
+    ) {
+      // Alone on the row: 7384 → 738.4 (snack) vs genuine 8013 (seasoning).
+      // Prefer /10 when the scaled value still looks like typical label sodium
+      // and no second corroborating thousands-digit reading exists.
+      const scaled = scaleDroppedDecimal(first, 1);
+      if (mg.length <= 1 && scaled >= 200 && scaled <= 1500) return scaled;
+    }
+    if (first != null && inRange(key, first) && first >= 50) return first;
     if (mg.length) return mg[0];
   }
 
   if (key === 'carbs_g') {
     const first = nums[0];
     // Decimal-dropped carbs on FSSAI slides: 54.9 → 549 or 5499.
+    // Brand panels with two decimals: 66.22 → 6622; OCR sometimes glues an
+    // extra digit (06622 → 67272).
     if (first != null && Number.isInteger(first)) {
+      if (first >= 50000 && first <= 99999 && inRange(key, scaleDroppedDecimal(first, 3))) {
+        return Math.round(scaleDroppedDecimal(first, 3) * 10) / 10;
+      }
       if (first >= 3000 && first <= 9000 && inRange(key, scaleDroppedDecimal(first, 2))) {
         return scaleDroppedDecimal(first, 2);
       }
@@ -431,8 +668,15 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
 
   if (key === 'fat_g') {
     // Prefer the first plausible per-100g value when it looks like a real low
-    // fat reading (gluten/flour), not when the high-fat snack column is first.
+    // fat reading (gluten/flour/seasoning), not when the high-fat snack column
+    // is first. Dual-column OCR tails often bleed the next row's carbs (31.4)
+    // into nums — a later "high fat" decimal must not overwrite a clear first.
     const first = nums[0];
+    // Two-decimal brand panels: 18.79 → 1879 (also when OCR splits as 879 1879).
+    const gluedTwo = nums.find(
+      (n) => Number.isInteger(n) && n >= 1000 && n <= 4500 && inRange(key, scaleDroppedDecimal(n, 2))
+    );
+    if (gluedTwo != null) return scaleDroppedDecimal(gluedTwo, 2);
     // 33.2 → 332 when the decimal is lost on crisp/chip tables.
     if (
       first != null &&
@@ -448,7 +692,8 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
       inRange(key, first) &&
       first < 12 &&
       !isLikelyRda(first) &&
-      !nums.some((n) => n >= 18 && n <= 75 && isDecimal(n))
+      (isDecimal(first) ||
+        !nums.some((n) => n >= 18 && n <= 75 && isDecimal(n)))
     ) {
       return first;
     }
@@ -469,11 +714,20 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
       const scaled = scaleDroppedDecimal(first, 2);
       if (scaled >= 3 && scaled <= 15 && inRange(key, scaled)) return scaled;
     }
-    // Multi-column snack rows: "Protein (g) 82 57 1%" → 8.2.
-    // Standalone concentrate rows: "Protein 75g" → keep 75.
+    // Multi-column snack rows: "Protein (g) 82 57 1%" → 8.2 (both first and
+    // serve columns lost their decimal). Concentrate rows: "Protein 75g 33%"
+    // must KEEP 75 — the second number is %RDA, not a serve macro.
     if (Number.isInteger(first) && first >= 40 && first <= 90) {
       const scaled = scaleDroppedDecimal(first, 1);
-      if (nums.length >= 2 && scaled >= 3 && scaled <= 15 && inRange(key, scaled)) {
+      const second = nums[1];
+      const secondLooksDroppedMacro =
+        Number.isInteger(second) && second >= 40 && second <= 99;
+      if (
+        secondLooksDroppedMacro &&
+        scaled >= 3 &&
+        scaled <= 15 &&
+        inRange(key, scaled)
+      ) {
         return scaled;
       }
       // Single-column snack OCR: "Protein 69g" next to chip-like digit runs.
@@ -493,11 +747,37 @@ function pickPer100gRowValue(nums, key, ctx = {}, written = new Set()) {
 
   if (key === 'saturated_fat_g') {
     // Prefer left-column sat fat; serve-column decimals (2.8) come after 13.8→138.
+    // Also keep genuine 0.0 / low first-column reads — dual-column tails often
+    // bleed the next nutrient (carbs 31.4) into nums.
     const first = nums[0];
+    // Two-decimal brand panels: 5.04 → 504 ( /10 would be an impossible 50.4g ).
+    if (
+      first != null &&
+      Number.isInteger(first) &&
+      first >= 300 &&
+      first <= 999 &&
+      !inRange(key, first / 10) &&
+      inRange(key, scaleDroppedDecimal(first, 2))
+    ) {
+      return scaleDroppedDecimal(first, 2);
+    }
     if (first != null && Number.isInteger(first) && first >= 50 && first <= 200 && inRange(key, first / 10)) {
       return first / 10;
     }
-    const mid = nums.find((n) => n >= 2 && n <= 40 && !isLikelyRda(n));
+    if (first != null && inRange(key, first) && first < 5) return first;
+    // Prefer a clear per-100g decimal (5.04) over a later %RDA integer (15)
+    // or a protein-bleed value (6.7) when both appear.
+    const per100Dec = decimals.find(
+      (n) => n >= 2 && n <= 12 && !isLikelyRda(n)
+    );
+    if (per100Dec != null) return per100Dec;
+    const mid = nums.find(
+      (n) =>
+        n >= 2 &&
+        n <= 40 &&
+        !isLikelyRda(n) &&
+        !(Number.isInteger(n) && n >= 14 && n <= 20)
+    );
     if (mid != null && (isDecimal(mid) || mid >= 5)) return mid;
     const sat = decimals.filter((n) => n >= 2 && n <= 40);
     if (sat.length) return sat[0];
@@ -541,8 +821,10 @@ export function hasFullNutritionTable(text) {
   if (!text) return false;
   const t = text.toLowerCase();
   const hasHeader =
-    /nutrition\s*information|nutritional\s*information/i.test(t) &&
-    (/per\s*100|%\s*gda|%\s*rda|per\s*serve/i.test(t));
+    (/nutrition\s*information|nutritional\s*information|nutrition\s*facts/i.test(t) &&
+      (/per\s*100|%\s*gda|%\s*rda|per\s*serve|serving\s*size/i.test(t) ||
+        /energy\s*\(?\s*kcal/i.test(t))) ||
+    (/nutrition\s*facts/i.test(t) && /protein/i.test(t));
   const hasMacros =
     /protein|prot[eai]{2,}/i.test(t) &&
     (/carbohydrate|carb|carhaty|cho\b|total\s*sugars/i.test(t) || /energy\s*\(?\s*kcal/i.test(t));
@@ -690,10 +972,12 @@ export function refineEnergyFromLabel(text, nutrition) {
   if (!text?.trim() || !nutrition) return nutrition;
   // A printed column's energy already matches its macros.
   if (nutrition._printedColumn) return nutrition;
+  const beverage = looksLikeBeverageLabel(text) || String(nutrition.per || '').toLowerCase().includes('ml');
+  const rangeOpts = { beverage };
   if (!hasPackLabelSection(text)) {
     const stripped = { ...nutrition };
     delete stripped.energy_kcal;
-    return sanitizeNutritionPer100g(stripped) || nutrition;
+    return sanitizeNutritionPer100g(stripped, rangeOpts) || nutrition;
   }
 
   const start = text.search(/nutrition/i);
@@ -702,15 +986,25 @@ export function refineEnergyFromLabel(text, nutrition) {
   // A three-digit value printed on the Energy row is stronger evidence than a
   // macro-derived candidate assembled from OCR number soup. Units themselves
   // are frequently read as "heal", "keal", etc., so anchor to the row label.
+  // Beverage panels often print 2-digit kcal (42–50) — include those too.
   const rowEnergyValues = [];
   for (const line of block.split(/\n/)) {
-    if (!/energy/i.test(line)) continue;
+    if (!/energy|\bkcal\b/i.test(line)) continue;
+    // Never treat "Serving=200ml" as energy just because the line also says kcal elsewhere.
+    if (/serving[=:\s]*\d+(?:\.\d+)?\s*ml\b/i.test(line) && !/energy/i.test(line)) continue;
     // Only digits the Energy row owns: on a merged or flattened line the carbs
     // row's "314" must not become energy.
-    const row = ownRowText(line.slice(line.search(/energy/i)));
-    for (const raw of row.match(/\b\d{3}(?:\.\d+)?\b/g) || []) {
+    const energyAt = line.search(/energy/i);
+    const row = energyAt >= 0 ? ownRowText(line.slice(energyAt)) : line;
+    const digitPat = beverage ? /\b\d{1,3}(?:\.\d+)?\b/g : /\b\d{3}(?:\.\d+)?\b/g;
+    for (const raw of row.match(digitPat) || []) {
       const value = Number(raw);
-      if (value >= 150 && value <= 600) rowEnergyValues.push(value);
+      if (inRange('energy_kcal', value, rangeOpts)) rowEnergyValues.push(value);
+    }
+    // Dropped two-decimal energy: 47047 → 470.47
+    for (const raw of row.match(/\b\d{5}\b/g) || []) {
+      const scaled = Number(raw) / 100;
+      if (inRange('energy_kcal', scaled, rangeOpts)) rowEnergyValues.push(scaled);
     }
   }
   const uniqueRowEnergy = [...new Set(rowEnergyValues)];
@@ -718,7 +1012,33 @@ export function refineEnergyFromLabel(text, nutrition) {
     return sanitizeNutritionPer100g({
       ...nutrition,
       energy_kcal: uniqueRowEnergy[0],
-    });
+      ...(beverage ? { per: '100ml' } : {}),
+    }, rangeOpts);
+  }
+  // Low-energy labels often OCR the serve column as another three-digit value
+  // (176 per 100g → 17.5 serve becomes 175). Prefer the first row reading.
+  if (uniqueRowEnergy.length >= 2 && uniqueRowEnergy.every((n) => n >= 150 && n < 300)) {
+    return sanitizeNutritionPer100g({
+      ...nutrition,
+      energy_kcal: uniqueRowEnergy[0],
+    }, rangeOpts);
+  }
+  // Beverage: prefer the value next to "kcal" on the Energy row over serve-size digits.
+  if (beverage && uniqueRowEnergy.length >= 1) {
+    const withKcal = [];
+    for (const line of block.split(/\n/)) {
+      if (!/energy/i.test(line)) continue;
+      for (const m of line.matchAll(/(\d{1,3}(?:\.\d+)?)\s*kcal/gi)) {
+        const v = Number(m[1]);
+        if (inRange('energy_kcal', v, rangeOpts)) withKcal.push(v);
+      }
+    }
+    const preferred = withKcal[0] ?? uniqueRowEnergy[0];
+    return sanitizeNutritionPer100g({
+      ...nutrition,
+      energy_kcal: preferred,
+      per: '100ml',
+    }, rangeOpts);
   }
 
   /** @type {number[]} */
@@ -748,10 +1068,22 @@ export function refineEnergyFromLabel(text, nutrition) {
 
   const picked = pickBestEnergyKcal(candidates, nutrition);
   if (picked == null) {
+    // Energy row printed a clear kcal but snack-band filters left candidates
+    // empty (e.g. 370 on Nutrition Facts). Prefer the row reading over strip.
+    if (uniqueRowEnergy.length) {
+      return sanitizeNutritionPer100g({
+        ...nutrition,
+        energy_kcal: uniqueRowEnergy[0],
+        ...(beverage ? { per: '100ml' } : {}),
+      }, rangeOpts);
+    }
+    if (nutrition.energy_kcal != null && inRange('energy_kcal', Number(nutrition.energy_kcal), rangeOpts)) {
+      return sanitizeNutritionPer100g(nutrition, rangeOpts);
+    }
     if (!hasFullNutritionTable(text)) {
       const stripped = { ...nutrition };
       delete stripped.energy_kcal;
-      return sanitizeNutritionPer100g(stripped) || nutrition;
+      return sanitizeNutritionPer100g(stripped, rangeOpts) || nutrition;
     }
     return nutrition;
   }
@@ -857,22 +1189,22 @@ function parseLineBasedNutrition(text) {
   } else {
     block = text.slice(idx, idx + 4000);
   }
-  const nutrition = { per: '100g' };
+  const nutrition = { per: looksLikeBeverageLabel(text) ? '100ml' : '100g' };
 
   /** @type {Array<{ re: RegExp, key: string }>} */
   // OCR frequently drops the space in "Total fat"/"Total sugars" (and mangles
   // the words: "Toulfat", "MddedSugans") — match fuzzily.
   const rowDefs = [
     { re: /protein|prote[il]n|poten\b/i, key: 'protein_g' },
-    { re: /carbohydrate|carhaty|carboh|carb\b|gabohydrate/i, key: 'carbs_g' },
-    { re: /total\s*sugars?|sagar|sagas|tate\s+sag|tow[il]\s*seg/i, key: 'sugar_g' },
+    { re: /carbohydrate|carhaty|carboh|carb\b|gabohydrate|drates/i, key: 'carbs_g' },
+    { re: /total\s*sugars?|sagar|sagas|tate\s+sag|tow[il]\s*seg|(?:^|[^a-z])ugars?|(?:^|[^a-z])sugars?/i, key: 'sugar_g' },
     { re: /[a-z]?dded\s*sug|sugsan|acded/i, key: 'added_sugar_g' },
-    { re: /satur?ated\s*fat|sawnted\s*fat/i, key: 'saturated_fat_g' },
+    { re: /satur?ated\s*fat|sawnted\s*fat|\bed\s*fa[tf]\b/i, key: 'saturated_fat_g' },
     { re: /trans\s*fat|tams\s*[fh]at|tamsfat/i, key: 'trans_fat_g' },
-    { re: /total\s*fat|to[tu][ao]?l\s*?fat|toulfat/i, key: 'fat_g' },
-    { re: /sodium/i, key: 'sodium_mg' },
+    { re: /total\s*fat|to[tu][ao]?l\s*?fat|toulfat|jotal\s*fat/i, key: 'fat_g' },
+    { re: /sodium|(?:^|\n)\s*mg\)?\s+\d{4,}/i, key: 'sodium_mg' },
     { re: /dietary\s*fib(?:re|er)|\bfib(?:re|er)\b/i, key: 'fiber_g' },
-    { re: /energy/i, key: 'energy_kcal' },
+    { re: /energy|\bkcal\b/i, key: 'energy_kcal' },
   ];
 
   const lines = block.split(/\n/);
@@ -902,8 +1234,8 @@ function parseLineBasedNutrition(text) {
     }
   }
 
-  return nutritionFieldCount(sanitizeNutritionPer100g(nutrition) || {}) >= 2
-    ? sanitizeNutritionPer100g(nutrition)
+  return nutritionFieldCount(sanitizeNutritionPer100g(nutrition, { beverage: looksLikeBeverageLabel(text) }) || {}) >= 2
+    ? sanitizeNutritionPer100g(nutrition, { beverage: looksLikeBeverageLabel(text) })
     : null;
 }
 
@@ -1065,12 +1397,27 @@ function repairOcrSugarDecimals(nutrition, text) {
  */
 function inferFatFromEnergyBalance(nutrition) {
   if (!nutrition) return nutrition;
+  // Liquids are typically 0g fat — never invent snack fat from a wrong energy seed.
+  if (String(nutrition.per || '').toLowerCase().includes('ml')) return nutrition;
   const e = Number(nutrition.energy_kcal);
   const p = Number(nutrition.protein_g) || 0;
   const c = Number(nutrition.carbs_g) || 0;
   const s = Number(nutrition.sugar_g) || 0;
   const sat = Number(nutrition.saturated_fat_g) || 0;
   const current = Number(nutrition.fat_g) || 0;
+
+  // Energy OCR digit-slip (470→410) with a still-plausible fat read: don't
+  // "correct" fat down to ~12g before the energy repair can restore 470.
+  if (
+    e >= 380 &&
+    e <= 430 &&
+    c >= 55 &&
+    p >= 5 &&
+    current >= 14 &&
+    current <= 25
+  ) {
+    return nutrition;
+  }
 
   if (sat >= 6 && sat <= 12 && (current < 8 || current < sat)) {
     const fromSat = Math.round(sat * 1.52 * 10) / 10;
@@ -1087,10 +1434,31 @@ function inferFatFromEnergyBalance(nutrition) {
     }
   }
 
+  // Instant noodles / mid-calorie packs (~430–520 kcal): OCR often drops the
+  // Total Fat row or under-reads it (15 instead of ~19) while energy + carbs +
+  // protein are solid — recover fat from Atwater balance.
+  if (e >= 430 && e <= 520 && c >= 50 && p >= 5) {
+    const implied = (e - p * 4 - c * 4) / 9;
+    if (
+      implied >= 12 &&
+      implied <= 25 &&
+      (current < 8 || !nutrition.fat_g || (current < implied - 2.5 && current <= 16))
+    ) {
+      nutrition.fat_g = Math.round(implied * 10) / 10;
+      return nutrition;
+    }
+  }
+
   if (!e || e < 300 || e > 430 || c < 30 || p < 5) return nutrition;
 
   const implied = (e - p * 4 - c * 4 - s * 4) / 9;
   if (implied < 8 || implied > 25) return nutrition;
+
+  // Don't clobber a solid fried-snack / noodle fat reading (15–35g) just because
+  // energy OCR lost a digit (470 → 410) and the balance now "implies" ~12g.
+  if (current >= 15 && current <= 40 && (sat === 0 || sat <= current + 0.2)) {
+    return nutrition;
+  }
 
   const looksWrong = current < 8 || current < sat || Math.abs(current - implied) > 4;
   if (looksWrong) nutrition.fat_g = Math.round(implied * 10) / 10;
@@ -1122,8 +1490,16 @@ function isBetterMacroValue(key, candidate, current) {
     if (current <= 5 && candidate > 5) return false;
   }
   if (key === 'fat_g') {
-    if (candidate >= 8 && candidate <= 22 && current < 8) return true;
-    if (current >= 8 && candidate < 8) return false;
+    // Explicit 0g must not lose to snack-band guesses (8.5 sodium / 10.9 carbs bleed).
+    // Still allow a later small real fat (seasoning 2.8, gluten 0.3) to replace a
+    // spurious zero from a weaker candidate.
+    if (current === 0 && candidate >= 8) return false;
+    if (current === 0 && candidate > 0 && candidate < 8) return true;
+    if (candidate === 0 && current > 0 && current < 8) return false;
+    if (candidate === 0 && current >= 8) return false;
+    // Under-read snack fat (1–7) may still upgrade into the fried-snack band.
+    if (candidate >= 8 && candidate <= 22 && current > 0 && current < 8) return true;
+    if (current >= 8 && current <= 40 && candidate > 0 && candidate < 8) return false;
   }
   if (key === 'saturated_fat_g') {
     if (candidate >= 5 && candidate <= 15 && current < 5) return true;
@@ -1164,6 +1540,53 @@ function mergeNutritionCandidates(candidates) {
  */
 function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHints(text)) {
   if (!nutrition) return nutrition;
+
+  const e0 = Number(nutrition.energy_kcal);
+  const f0 = Number(nutrition.fat_g);
+  const c0 = Number(nutrition.carbs_g);
+  const p0 = Number(nutrition.protein_g);
+  // Fix energy digit-slip (470→410) BEFORE fat-from-energy inference can
+  // overwrite a correct ~18g fat reading with a ~12g balance leftover.
+  if (
+    e0 >= 390 &&
+    e0 <= 450 &&
+    f0 >= 12 &&
+    f0 <= 35 &&
+    c0 >= 55 &&
+    p0 >= 4 &&
+    p0 <= 20
+  ) {
+    const est = estimateKcalFromMacros(nutrition);
+    // Common hundreds-digit slip on FSSAI panels: 470.47 → 410.47.
+    // Maggi (~384) is excluded by the e0 >= 390 floor.
+    const slippedUp = Math.round((e0 + 60) * 100) / 100;
+    if (slippedUp >= 450 && slippedUp <= 560) {
+      nutrition.energy_kcal = slippedUp;
+    } else if (
+      est != null &&
+      est > e0 &&
+      Math.abs(est - e0) >= 35 &&
+      Math.abs(est - e0) <= 120
+    ) {
+      // Only raise toward Atwater (digit slip). Never pull energy down when
+      // fat OCR is short — that produced fake ~437 kcal readings.
+      nutrition.energy_kcal = est;
+    }
+  }
+
+  // After restoring energy, recover under-read fat from the balance.
+  {
+    const e = Number(nutrition.energy_kcal);
+    const p = Number(nutrition.protein_g) || 0;
+    const c = Number(nutrition.carbs_g) || 0;
+    const f = Number(nutrition.fat_g) || 0;
+    if (e >= 450 && e <= 520 && c >= 55 && p >= 5) {
+      const implied = Math.round(((e - p * 4 - c * 4) / 9) * 10) / 10;
+      if (implied >= 15 && implied <= 25 && (f < 8 || f < implied - 2)) {
+        nutrition.fat_g = implied;
+      }
+    }
+  }
 
   const e = Number(nutrition.energy_kcal);
   const snackEnergy = e >= 480 && e <= 600;
@@ -1213,15 +1636,83 @@ function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHin
     }
   }
 
-  // Dropped-decimal sugars on chip tables: 11 → 1.1, added 07 → 0.7.
+  // Low-energy seasoning / sauce labels: "Total Fat 28" meant 2.8 when the
+  // decimal point drops. Prefer the scaled value when Atwater matches energy.
+  {
+    const e = Number(nutrition.energy_kcal);
+    const f = Number(nutrition.fat_g);
+    const p = Number(nutrition.protein_g) || 0;
+    const c = Number(nutrition.carbs_g) || 0;
+    if (
+      e >= 100 &&
+      e <= 280 &&
+      Number.isInteger(f) &&
+      f >= 15 &&
+      f <= 45 &&
+      inRange('fat_g', f / 10)
+    ) {
+      const scaled = f / 10;
+      const errFull = Math.abs(e - (p * 4 + c * 4 + f * 9));
+      const errScaled = Math.abs(e - (p * 4 + c * 4 + scaled * 9));
+      if (errScaled + 30 < errFull || (c >= 20 && c <= 50 && p >= 2 && p <= 20)) {
+        nutrition.fat_g = scaled;
+      }
+    }
+  }
+
+  // Dropped-decimal sugars: 11 → 1.1, 18 → 1.8, 17 → 1.7, added 07 → 0.7.
   // Do NOT scale plain 5–9g sugars (Mad Angles ~6g is real).
-  if (snackEnergy) {
+  // Snack energy (480–600) is sufficient; also repair noodles / mid-energy
+  // savoury packs (300–450 kcal, high carbs) where fat may be only ~12g,
+  // and magenta slides that lose energy but still show snack carbs+fat.
+  {
     const s = Number(nutrition.sugar_g);
     const a = Number(nutrition.added_sugar_g);
-    if (Number.isInteger(s) && s >= 10 && s <= 25 && inRange('sugar_g', scaleDroppedDecimal(s, 1))) {
+    const f = Number(nutrition.fat_g);
+    const c = Number(nutrition.carbs_g);
+    const snackShaped =
+      snackEnergy ||
+      (c >= 45 && f >= 15) ||
+      (c >= 45 && Number(nutrition.saturated_fat_g) >= 10) ||
+      (c >= 45 &&
+        Number(nutrition.protein_g) >= 4 &&
+        Number(nutrition.protein_g) <= 15) ||
+      (e >= 480 && e <= 600 && c >= 40);
+    const packagedSavoury =
+      snackEnergy ||
+      snackShaped ||
+      (c >= 45 && f >= 10) ||
+      (e >= 300 &&
+        e <= 600 &&
+        c >= 45 &&
+        (f >= 10 ||
+          nutrition.added_sugar_g == null ||
+          (Number.isFinite(a) &&
+            Number.isInteger(s) &&
+            s >= 10 &&
+            a <= scaleDroppedDecimal(s, 1) + 0.05)));
+
+    if (
+      packagedSavoury &&
+      Number.isInteger(s) &&
+      s >= 10 &&
+      s <= 25 &&
+      inRange('sugar_g', scaleDroppedDecimal(s, 1))
+    ) {
+      nutrition.sugar_g = scaleDroppedDecimal(s, 1);
+    }
+    // 6.0 → 60 on marketing slides (out of the 10–25 band).
+    if (
+      snackShaped &&
+      Number.isInteger(s) &&
+      s >= 50 &&
+      s <= 90 &&
+      inRange('sugar_g', scaleDroppedDecimal(s, 1))
+    ) {
       nutrition.sugar_g = scaleDroppedDecimal(s, 1);
     }
     if (
+      packagedSavoury &&
       Number.isInteger(a) &&
       a >= 5 &&
       a <= 25 &&
@@ -1289,13 +1780,14 @@ function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHin
     }
   }
 
-  // "1.7" reads as "17" when the dot is lost. In a high-fat savoury snack an
+  // "1.7" reads as "17" when the dot is lost. In a packaged savoury product an
   // integer total sugar of 10-20 g next to a small decimal added-sugar value
   // is a dropped decimal, not real fruit sugar (which such snacks don't have).
   {
     const s = Number(nutrition.sugar_g);
     const a = Number(nutrition.added_sugar_g);
     const f = Number(nutrition.fat_g);
+    const c = Number(nutrition.carbs_g);
     if (
       Number.isInteger(s) &&
       s >= 10 &&
@@ -1304,7 +1796,7 @@ function repairMisreadDecimalMacros(nutrition, text, hints = extractLineMacroHin
       hasMacroDecimal(a) &&
       a <= 2.5 &&
       s / 10 >= a &&
-      f >= 15
+      (f >= 10 || c >= 45)
     ) {
       nutrition.sugar_g = s / 10;
     }
@@ -1410,12 +1902,19 @@ function finalizeParsedNutrition(nutrition, text) {
   if (!nutrition) return null;
   // Verified against its own energy — the repairs below would only undo it.
   if (nutrition._printedColumn) return nutrition;
+  const beverage = looksLikeBeverageLabel(text);
+  const rangeOpts = { beverage };
+  if (beverage) nutrition = { ...nutrition, per: '100ml' };
   const hints = extractLineMacroHints(text);
   /** @type {Record<string, unknown>} */
   const merged = { ...nutrition };
   for (const [key, val] of Object.entries(hints)) {
     if (val == null) continue;
     const cur = Number(merged[key]);
+    // Never overwrite an explicit zero fat with a snack-band hint (soft drinks
+    // are 0g fat; a nearby sodium decimal must not become "elevated fat").
+    if (key === 'fat_g' && cur === 0) continue;
+    if (beverage && key === 'fat_g') continue;
     const shouldOverride =
       merged[key] == null ||
       (key === 'carbs_g' && cur >= 75) ||
@@ -1433,10 +1932,163 @@ function finalizeParsedNutrition(nutrition, text) {
   // Seed repairs with the row-anchored energy first. Energy determines whether
   // dropped macro decimals and an implausibly low total-fat read can be safely
   // repaired from the label's own macro balance.
-  const energySeed = refineEnergyFromLabel(text, sanitizeNutritionPer100g(merged));
+  const energySeed = refineEnergyFromLabel(text, sanitizeNutritionPer100g(merged, rangeOpts));
   if (energySeed?.energy_kcal != null) merged.energy_kcal = energySeed.energy_kcal;
+  if (beverage) merged.per = '100ml';
   const repaired = repairMisreadDecimalMacros(merged, text, hints);
-  return refineEnergyFromLabel(text, sanitizeNutritionPer100g(repaired));
+  let finalized = refineEnergyFromLabel(text, sanitizeNutritionPer100g(repaired, rangeOpts));
+
+  // Nutrition Facts BOP OCR often prints the per-100g kcal on the serving-size
+  // line ("… Per 100g … 370") while the Energy row itself is garbled.
+  // Do not grab pincode fragments (Mumbai 400016 → 400).
+  // Do not grab "Serving=200ml" (the pack serve size is not energy).
+  if (finalized && finalized.energy_kcal == null && /nutrition\s*facts/i.test(text)) {
+    const factsIdx = text.search(/nutrition\s*facts/i);
+    const block = text.slice(factsIdx, factsIdx + 600);
+    const candidates = [];
+    const per100 = block.match(
+      /per\s*100\s*g[^\d]{0,100}?(\d{3})(?!\d)/i
+    );
+    if (per100) candidates.push(parseFloat(per100[1]));
+    // Solid packs only: "servings … 370". Skip when the number is a millilitre serve.
+    if (!beverage) {
+      const servings = block.match(
+        /servings?[^\d]{0,60}?(\d{3})(?!\d)(?!\s*ml)/i
+      );
+      if (servings) candidates.push(parseFloat(servings[1]));
+    }
+    // Beverage: take "44 kcal" / "Energy … 44" directly when present.
+    if (beverage) {
+      for (const m of block.matchAll(/(\d{1,3}(?:\.\d+)?)\s*kcal/gi)) {
+        const v = parseFloat(m[1]);
+        if (inRange('energy_kcal', v, rangeOpts)) candidates.push(v);
+      }
+    }
+    const energyish = beverage
+      ? []
+      : [...block.matchAll(/\b(1[5-9]\d|[2-5]\d{2}|600)(?!\d)/g)].map((m) =>
+          parseFloat(m[1])
+        );
+    // Prefer values anchored near serving / per-100g cues over free-floating
+    // three-digit noise (addresses, licence fragments).
+    for (const v of [...candidates, ...energyish]) {
+      if (inRange('energy_kcal', v, rangeOpts)) {
+        finalized = sanitizeNutritionPer100g(
+          { ...finalized, energy_kcal: v, ...(beverage ? { per: '100ml' } : {}) },
+          rangeOpts
+        );
+        break;
+      }
+    }
+  }
+
+  // Magenta / pale slides often keep ENERGY (kcal) but lose the digits. When
+  // core macros are intact, seed kcal from the Atwater balance rather than
+  // leaving energy undefined (which also blocks sugar decimal repairs).
+  // Intact = protein, carbs and fat all read, and the table isn't dropping
+  // decimal points; otherwise the estimate is built on misreads (protein "63"
+  // for 6.3 seeded 414 kcal on a 176 kcal label).
+  if (finalized && finalized.energy_kcal == null) {
+    const hasEnergyCue =
+      /energy\s*\(?\s*kcal/i.test(text) ||
+      (/nutrition\s*facts/i.test(text) && /per\s*100/i.test(text));
+    const macrosIntact =
+      finalized.protein_g != null &&
+      finalized.carbs_g != null &&
+      finalized.fat_g != null &&
+      !hasDroppedDecimalEvidence(finalized, text);
+    const est = estimateKcalFromMacros(finalized);
+    if (hasEnergyCue && macrosIntact && est != null && est >= 150 && est <= 600) {
+      finalized = sanitizeNutritionPer100g({ ...finalized, energy_kcal: est });
+    }
+  }
+
+  // Explicit zero-fat rows ("Total Fat 0g" / OCR "Og") beat any merged guess.
+  // Require a true zero token — do not match the leading 0 in values like 0.3g.
+  if (
+    finalized &&
+    /total\s*fat[^\n]{0,24}?(?<![\d.])0(?:\.0+)?\s*g\b/i.test(text) &&
+    Number(finalized.fat_g) > 0
+  ) {
+    finalized = sanitizeNutritionPer100g({ ...finalized, fat_g: 0 }, rangeOpts);
+  }
+
+  // Fat cannot contribute more calories than total energy (sodium/carbs bleed
+  // into fat_g is common on soft-drink panels: 8.5mg → 8.5g fat).
+  if (
+    finalized &&
+    finalized.energy_kcal != null &&
+    finalized.fat_g != null &&
+    Number(finalized.fat_g) > 0 &&
+    Number(finalized.fat_g) * 9 > Number(finalized.energy_kcal) + 5
+  ) {
+    const cleared = { ...finalized };
+    delete cleared.fat_g;
+    finalized = sanitizeNutritionPer100g(cleared, rangeOpts);
+  }
+
+  // Soft drinks: if fat equals a nearby sodium reading, it is almost always a
+  // column bleed — prefer sodium and clear fat when energy is too low for fat.
+  if (
+    beverage &&
+    finalized &&
+    finalized.fat_g != null &&
+    finalized.sodium_mg != null &&
+    Math.abs(Number(finalized.fat_g) - Number(finalized.sodium_mg)) < 0.05 &&
+    Number(finalized.energy_kcal) < 120
+  ) {
+    const cleared = { ...finalized };
+    delete cleared.fat_g;
+    finalized = sanitizeNutritionPer100g(cleared, rangeOpts);
+  }
+
+  // Brand panels sometimes lose the "Protein" row label entirely. When energy
+  // + carbs + fat are solid, back-solve protein from Atwater (4/4/9).
+  if (
+    finalized &&
+    finalized.protein_g == null &&
+    finalized.energy_kcal != null &&
+    finalized.carbs_g != null &&
+    finalized.fat_g != null &&
+    !beverage
+  ) {
+    const e = Number(finalized.energy_kcal);
+    const c = Number(finalized.carbs_g);
+    const f = Number(finalized.fat_g);
+    const protein = (e - c * 4 - f * 9) / 4;
+    if (protein >= 2 && protein <= 25) {
+      finalized = sanitizeNutritionPer100g({
+        ...finalized,
+        protein_g: Math.round(protein * 10) / 10,
+      });
+    }
+  }
+
+  // OCR sometimes misreads one energy digit (470.47 → 410.47). Prefer Atwater
+  // when macros are coherent and the printed energy is far BELOW the macro
+  // estimate (digit slip). Never pull a solid ~470 reading DOWN when fat OCR
+  // is incomplete (fat 15 → Atwater 437 would wrongly replace 470).
+  if (
+    finalized &&
+    finalized.energy_kcal != null &&
+    finalized.carbs_g != null &&
+    finalized.fat_g != null &&
+    finalized.protein_g != null
+  ) {
+    const est = estimateKcalFromMacros(finalized);
+    const e = Number(finalized.energy_kcal);
+    if (
+      est != null &&
+      est > e &&
+      Math.abs(est - e) >= 40 &&
+      Math.abs(est - e) <= 120 &&
+      Number(finalized.fat_g) >= 15
+    ) {
+      finalized = sanitizeNutritionPer100g({ ...finalized, energy_kcal: est });
+    }
+  }
+
+  return finalized;
 }
 
 /**
@@ -1470,10 +2122,16 @@ function parseSingleColumnUnitTable(text) {
 
   const idx = text.search(/nutrition/i);
   const block = idx >= 0 ? text.slice(idx, idx + 2500) : text.slice(0, 2500);
+  const beverage = looksLikeBeverageLabel(text);
 
   /** @type {Array<{ re: RegExp, key: string, min: number, max: number }>} */
   const rows = [
-    { re: /energ|ener\b|kcal|keal|calor/i, key: 'energy_kcal', min: 150, max: 600 },
+    {
+      re: /energ|ener\b|kcal|keal|calor/i,
+      key: 'energy_kcal',
+      min: beverage ? 0 : 150,
+      max: beverage ? 150 : 600,
+    },
     { re: /satur|sat[ue]rated/i, key: 'saturated_fat_g', min: 0, max: 40 },
     { re: /trans\s*fat|trans/i, key: 'trans_fat_g', min: 0, max: 5 },
     { re: /total\s*fat|\bfat\b/i, key: 'fat_g', min: 0, max: 75 },
@@ -1481,12 +2139,12 @@ function parseSingleColumnUnitTable(text) {
     { re: /which\s*sugar|sugars?|sugor|sagar/i, key: 'sugar_g', min: 0, max: 60 },
     { re: /carbo|carb\b|carho|carhaty/i, key: 'carbs_g', min: 0, max: 90 },
     { re: /prote|prota|protei|prot\b/i, key: 'protein_g', min: 0, max: 90 },
-    { re: /sodium/i, key: 'sodium_mg', min: 0, max: 5000 },
+    { re: /sodium/i, key: 'sodium_mg', min: 0, max: 15000 },
     { re: /\bsalt\b/i, key: 'salt_g', min: 0, max: 15 },
     { re: /fibre|fiber|dietary/i, key: 'fiber_g', min: 0, max: 30 },
   ];
 
-  const nutrition = { per: '100g' };
+  const nutrition = { per: beverage ? '100ml' : '100g' };
   for (const line of block.split(/\n/)) {
     const nums = (line.match(/\d+\.?\d*/g) || [])
       .map((x) => parseFloat(x))
@@ -1517,13 +2175,15 @@ function parseDualColumnPer100g(text) {
 
   if (!hasTable) return null;
 
-  // FSSAI 3-column tables (% RDA bleed) parse more reliably line-by-line.
-  if (/%\s*rda|%\s*gda/i.test(block)) {
+  // Multi-column tables (% RDA / % serve) parse more reliably line-by-line.
+  // Some OCR dumps only keep a bare "%" after the serve column — still prefer
+  // row parsing when the line parser recovers a full macro set.
+  if (/%\s*rda|%\s*gda|%\s*$|%\s+\d/im.test(block) || /\d\.\d\s*%/.test(block)) {
     const lineParsed = parseLineBasedNutrition(text);
     if (lineParsed && nutritionFieldCount(lineParsed) >= 3) return lineParsed;
   }
 
-  const nutrition = { per: '100g' };
+  const nutrition = { per: looksLikeBeverageLabel(text) ? '100ml' : '100g' };
   /** @type {Array<[RegExp, string]>} */
   const rowPatterns = [
     [/energy\s*\(?\s*kcal\s*\)?[^\d]*([\d.]+)/i, 'energy_kcal'],
@@ -1559,8 +2219,15 @@ function parseDualColumnPer100g(text) {
   }
 
   const cleaned = sanitizeNutritionPer100g(nutrition);
-  if (nutritionFieldCount(cleaned) >= 2) return cleaned;
-  return parseLineBasedNutrition(text);
+  // Regex dual-column patterns miss garbled brand-panel labels ("drates",
+  // "ed Fat", bare "mg)"). Always merge a line-based pass so those rows land.
+  const lineParsed = parseLineBasedNutrition(text);
+  const merged = mergeNutritionCandidates(
+    [cleaned, lineParsed].filter((n) => n && nutritionFieldCount(n) > 0)
+  );
+  if (merged && nutritionFieldCount(merged) >= 2) return merged;
+  if (cleaned && nutritionFieldCount(cleaned) >= 2) return cleaned;
+  return lineParsed;
 }
 
 /**
@@ -1570,7 +2237,9 @@ export function hasPackLabelSection(text) {
   if (!text) return false;
   const t = text.toLowerCase();
   return (
-    /nutrition\s*information|nutritional\s*information|nutr[il]tion\s*inf/i.test(t) ||
+    /nutrition\s*information|nutritional\s*information|nutr[il]tion\s*inf|nutrition\s*facts/i.test(
+      t
+    ) ||
     /per\s*100\s*g|per\s*serve|%\s*gda|%\s*rda/i.test(t) ||
     (/energy\s*\(?\s*kcal/i.test(t) && /protein|carbohydrate|sodium/i.test(t)) ||
     /noodles\s*:|tastemaker|refined wheat flour/i.test(t)
@@ -2215,12 +2884,16 @@ export function parseBestNutritionBlock(text) {
   // sat/trans alone (pale Lay's OCR) must not short-circuit before line repair.
   const direct = parseNutritionTable(text);
   if (direct?._printedColumn) return direct;
+  const beverage = looksLikeBeverageLabel(text);
+  // Soft drinks often OCR protein as "Og" / missing — still trust a complete
+  // low-energy panel rather than merging snack-band fat guesses on top.
   if (
-    nutritionFieldCount(direct) >= 6 &&
+    nutritionFieldCount(direct) >= 5 &&
     direct?.energy_kcal != null &&
-    direct?.protein_g != null &&
     direct?.carbs_g != null &&
-    (direct?.fat_g != null || Number(direct.energy_kcal) < 450)
+    (direct?.fat_g != null || beverage || Number(direct.energy_kcal) < 120) &&
+    (direct?.protein_g != null || beverage || Number(direct.energy_kcal) < 120) &&
+    (beverage || Number(direct.energy_kcal) < 450 || direct?.protein_g != null)
   ) {
     return finalizeParsedNutrition(direct, text);
   }
@@ -2277,6 +2950,8 @@ export function extractBarcodeFromText(text) {
   if (!text) return null;
   /** @type {Set<string>} */
   const found = new Set();
+  /** @type {Set<string>} */
+  const explicit = new Set();
 
   const compact = text.replace(/[^\d]/g, '');
   const india13 = compact.match(/890\d{10}/g);
@@ -2285,6 +2960,18 @@ export function extractBarcodeFromText(text) {
   for (let i = 0; i <= compact.length - 13; i++) {
     const sub = compact.slice(i, i + 13);
     if (sub.startsWith('890')) found.add(sub);
+  }
+
+  // Prefer digit runs that appear as standalone tokens (printed under bars),
+  // not every 12-digit slice of a digit soup (many pass UPC checksum by chance).
+  for (const m of text.match(/\b\d{12,13}\b/g) || []) {
+    if (m.length === 13 && isValidEan13(m)) {
+      found.add(m);
+      explicit.add(m);
+    } else if (m.length === 12 && isValidEan13(`0${m}`)) {
+      found.add(m);
+      explicit.add(m);
+    }
   }
 
   const candidates = text.match(/\b(\d[\d\s]{10,18}\d)\b/g) || [];
@@ -2296,10 +2983,18 @@ export function extractBarcodeFromText(text) {
   const list = [...found];
   if (!list.length) return null;
   const valid13 = list.filter((b) => b.length === 13 && isValidEan13(b));
-  const pool = valid13.length ? valid13 : list;
+  const valid12Explicit = [...explicit].filter(
+    (b) => b.length === 12 && isValidEan13(`0${b}`)
+  );
+  const pool = valid13.length
+    ? valid13
+    : valid12Explicit.length
+      ? valid12Explicit
+      : list;
   return (
     pool.find((b) => b.length === 13 && b.startsWith('890')) ||
     pool.find((b) => b.length === 13) ||
+    pool.find((b) => b.length === 12 && isValidEan13(`0${b}`)) ||
     pool.sort((a, b) => b.length - a.length)[0]
   );
 }

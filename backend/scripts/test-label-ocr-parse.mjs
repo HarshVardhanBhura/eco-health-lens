@@ -36,3 +36,18 @@ if (palm.flags.length !== 1) {
   process.exit(1);
 }
 console.log('OK palm flag once:', palm.flags[0].reason);
+
+for (const claim of [
+  'Zero palm oil',
+  'No Palm Oil',
+  'ZERO PALM OIL & 100% UNJUNKED',
+  'Whole Wheat Flour, Refined Rice Bran Oil. Zero palm oil',
+]) {
+  const a = scoreAdditives(claim);
+  if (a.flags.some((f) => /palm/i.test(f.name))) {
+    console.error('FAIL palm negation', claim, a.flags);
+    process.exit(1);
+  }
+}
+console.log('OK palm negation (zero/no palm oil not flagged)');
+

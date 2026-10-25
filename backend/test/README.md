@@ -74,6 +74,14 @@ Notes:
 
 - `liveImages` / `liveExpected` are optional — omit them for parser-only
   fixtures (e.g. when the Amazon listing is gone).
+- Non-food eco fixtures use `expectedEco` instead of `ocrSamples`:
+  `{ "estimated": true/false, "insufficientData": false, "categoryId": "...", "total": { "min", "max" } }`.
+- Food fixtures with no readable label use `expectedHealthCategory`:
+  `{ "id": "biscuits_cookies", "estimated": true, "insufficientData": false, "total": { "min", "max" } }`.
+- A fixture may instead hold a `products` array — one entry per product class,
+  each with its own `expectedEco` or `expectedHealthCategory`. Use this for
+  breadth across categories (see `category-matrix.json`) rather than adding a
+  file per listing; per-product results are printed indented under the fixture.
 - `offMatch: true` asserts the barcode resolves in Open Food Facts; use
   `false` when the product is known to be missing there so the test documents
   that expectation.
@@ -88,6 +96,13 @@ Notes:
 | `maggi-masala-noodles.json` | %GDA 3-column table, dropped decimals within-range (82→8.2, 11→1.1), added-sugar > total-sugar cap repair, back-of-pack barcode decode |
 | `tedhe-medhe.json` | White-on-magenta infographic slide, `(6)`→`(g)` misreads, savoury-snack sugar repair (17→1.7), sodium dropped decimal (7384→738.4), energy-balance carbs cross-check, dedicated EAN slide decode |
 | `bingo-chilli-sprinkled.json` | No OCR-able table (small/curved back-of-pack, undecodable pack barcode) — scores purely via dedicated EAN slide → Open Food Facts (grade E). Guards the barcode-only path. |
+| `urban-platter-everything-seasoning.json` | High-sodium seasoning (8013 mg/100g), dual-column serve bleed, olive-oil ingredients, UPC `701098276574` (not in OFF) |
 | `urban-platter-wheat-gluten-500g.json` | High-protein concentrate (75g/100g), barcode → OFF match (`701098222205`), g→9 protein misread (759→75) |
 | `urban-platter-wheat-gluten-1kg.json` | Same concentrate label via pack OCR (barcode `701098222212` **not** in OFF), white-label BOP live image `71dDdI6gIwL` |
+| `ambrane-powerbank-eco.json` | Non-food category eco fallback (power bank → `electronics_battery`, estimated, not N/A) |
+| `ecoflow-power-station-eco.json` | Non-food category eco fallback (portable power station → `electronics_battery`) |
+| `atomic-habits-book-eco.json` | Non-food category eco fallback (book → `books_paper`, estimated) |
+| `espero-scissors-eco.json` | Non-food **material** eco path (stainless steel) — must not use category fallback |
+| `category-matrix.json` | 16 real Amazon.in listings, one per product class: eco via composition (plastic jars, cotton tee, sheesham table) and via category estimate (cable, footwear, yoga mat, shampoo, wiper blade, puzzle, wall-clock catch-all); category-health macros for biscuits, chocolate, cola, cereal, namkeen, ice cream |
+| `soft-drink-nutrition-facts.json` | Per-100ml beverage OCR: refuse `Serving=200ml` as energy, keep low kcal, repair sodium `85`→`8.5`, trailing `g`→`9` on sugar; health scored as a drink (not a snack) |
 | `urban-platter-seasoning-dark-panel-ocr.json` | Real Tesseract reads of the Urban Platter seasoning's dark nutrition panel, where the Energy/Total Fat rows have no digits and decimals are dropped (314 for 31.4): no energy or fat may be invented (was 378–414 kcal from misread macros, fat from the next row or from "Serving size 10"), and the read is not used as the pack's nutrition |

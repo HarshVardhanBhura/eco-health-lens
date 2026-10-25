@@ -344,6 +344,15 @@ export function buildHealthRationale(merged, additiveResult, components) {
       type: 'neutral',
       text: `Nutrition is typical for ${merged.wholeFoodName || 'this whole food'} (reference values) — not from this pack’s nutrition label.`,
     });
+  } else if (merged.categoryHealthEstimate) {
+    rationale.push({
+      type: 'neutral',
+      text:
+        merged.categoryHealthReason ||
+        `Nutrition is a typical estimate for ${
+          merged.categoryHealthName || 'this product type'
+        } — not from this pack’s nutrition label.`,
+    });
   } else if (merged.nutritionInferred) {
     rationale.push({
       type: 'neutral',

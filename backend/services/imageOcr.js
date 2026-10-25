@@ -7,6 +7,7 @@ import {
   hasPackLabelSection,
   hasFullNutritionTable,
   isConfidentLabelNutrition,
+  hasCoreNutritionForScore,
   refineEnergyFromLabel,
   sanitizeNutritionPer100g,
 } from '../scoring/nutritionParse.js';
@@ -22,7 +23,7 @@ import {
   recognizeRaced,
   OcrTimeoutError,
 } from './labelOcr.js';
-import { looksLightOnDark } from './labelPreprocess.js';
+import { looksLightOnDark, extractTopLeftNutritionCrop, preprocessLabelBufferSoft, preprocessLabelBufferInverted } from './labelPreprocess.js';
 import { createMemoizedOcrWorker } from './ocrMemo.js';
 import { OCR_TIME_SCALE } from './ocrTiming.js';
 import { recognizeWithPaddle } from './paddleOcr.js';
@@ -31,10 +32,10 @@ const NUTRITION_ALT_RE =
   /nutrition|ingredient|label|facts|back\s*of|pack|barcode|composition|allergen|per\s*100/i;
 
 const MAX_IMAGES = 4;
-const MAX_AUTO_NUTRITION_IMAGES = 4;
+const MAX_AUTO_NUTRITION_IMAGES = 3;
 
-/** Render free tier HTTP requests time out around 30s — stay well under this budget. */
-const DEFAULT_OCR_BUDGET_MS = 22_000;
+/** Keep OCR interactive — users abandon long waits; phase-1 estimate covers gaps. */
+const DEFAULT_OCR_BUDGET_MS = 18_000;
 
 function overOcrBudget(deadline) {
   return deadline != null && Date.now() >= deadline;
@@ -384,6 +385,21 @@ function applyOcrText(state, text, imageId = null, options = {}) {
   }
 
   let nutrition = parseBestNutritionBlock(text);
+  const labelScore = scoreLabelOcrText(text);
+  // scoreLabelOcrText is often stronger on noisy BOP OCR (WickedGud top-left
+  // tables). Prefer it when it recovers a fuller core macro set.
+  {
+    const scoredN = labelScore?.nutrition;
+    if (
+      scoredN &&
+      nutritionFieldCount(scoredN) > nutritionFieldCount(nutrition) &&
+      (hasCoreNutritionForScore(scoredN) ||
+        nutritionFieldCount(scoredN) >= 4 ||
+        !nutrition)
+    ) {
+      nutrition = scoredN;
+    }
+  }
   const supplemental = options.supplementalNutrition;
   if (nutrition && supplemental && (options.supplementalRowEvidence || 0) >= 3) {
     const primaryEnergy = Number(nutrition.energy_kcal);
@@ -434,17 +450,18 @@ function applyOcrText(state, text, imageId = null, options = {}) {
   }
   const count = nutritionFieldCount(nutrition);
   const labelChunk = hasPackLabelSection(text);
-  const labelScore = scoreLabelOcrText(text);
   const anchoredParse =
     labelScore.nutrition?.energy_kcal != null &&
     (labelScore.rowEvidence || 0) >= 1 &&
     nutritionFieldCount(labelScore.nutrition) >= 3;
 
+  const coreComplete = hasCoreNutritionForScore(nutrition) && count >= 4;
   const tableLike =
     labelChunk ||
     hasFullNutritionTable(text) ||
     (labelScore.score || 0) >= 40 ||
-    anchoredParse;
+    anchoredParse ||
+    coreComplete;
   const effectiveOcrScore = anchoredParse
     ? Math.max(labelScore.score || 0, 60 + nutritionFieldCount(labelScore.nutrition) * 5)
     : labelScore.score || 0;
@@ -455,7 +472,10 @@ function applyOcrText(state, text, imageId = null, options = {}) {
       imageId,
       text,
       labelChunk: labelChunk || hasFullNutritionTable(text),
-      confident: labelScore.confident || isConfidentLabelNutrition(nutrition, text),
+      confident:
+        labelScore.confident ||
+        isConfidentLabelNutrition(nutrition, text) ||
+        coreComplete,
       ocrScore: effectiveOcrScore,
       rowEvidence: labelScore.rowEvidence || 0,
       nutritionImage: Boolean(options.nutritionImage),
@@ -616,14 +636,10 @@ export async function extractFromProductImages(images, options = {}) {
     // *this* image through the crop+preprocess label pipeline. Escalations are
     // capped so the extra heavy passes never blow the request's OCR budget.
     let labelEscalations = 0;
-    const MAX_LABEL_ESCALATIONS = 3;
+    const MAX_LABEL_ESCALATIONS = 1;
     // Per-image OCR ceiling: bounds each image so a single heavy composite can't
     // eat the whole request budget and starve the cleaner images behind it.
-    // Coloured infographic slides need the full multi-region preprocess+whitelist
-    // escalation, whose winning pass lands ~17s in, so the ceiling must cover that.
-    // The cheap keyword gate keeps this heavy path from running on non-label images,
-    // so at most one image per request actually spends it.
-    const PER_IMAGE_OCR_MS = 20_000 * timeScale;
+    const PER_IMAGE_OCR_MS = 8_000 * timeScale;
     // The cheap keyword-gate pass must show at least one
     // of these before we spend the expensive crop+preprocess escalation. Busy
     // lifestyle/food shots mis-triaged as nutrition slides produce none, so they
@@ -633,10 +649,140 @@ export async function extractFromProductImages(images, options = {}) {
     // Cap the cheap keyword-gate pass so it can't itself eat the per-image
     // budget (a busy composite's single flat pass is ~1.5s; multi-psm fallback
     // was burning 5s+ on images we end up discarding anyway).
-    const GATE_PASS_MS = 4_000 * timeScale;
-    // White marketing nutrition panels need contrast + multi-region OCR (~25–35s).
-    const PER_IMAGE_OCR_MS_LABEL = 35_000 * timeScale;
+    const GATE_PASS_MS = 2_500 * timeScale;
+    // Label escalation must fit inside the global ~18–22s budget — one heavy
+    // multi-region pass used to burn 35s alone.
+    const PER_IMAGE_OCR_MS_LABEL = 12_000 * timeScale;
     const tesseractWithEscalation = async (buffer, url, labelImage, deadline, imageRole, opts = {}) => {
+      // Fast top-left probe for full-frame BOP / nutrition slides where the
+      // FSSAI table sits top-left (WickedGud etc.). Beats burning 30s+ on
+      // right-side cooking-instruction crops.
+      if (
+        (imageRole === 'nutrition_table' || imageRole === 'back_of_pack') &&
+        !/#(?:label|back)-crop/i.test(url || '') &&
+        !overOcrBudget(deadline)
+      ) {
+        try {
+          const tl = await extractTopLeftNutritionCrop(buffer);
+          if (tl) {
+            const soft = await preprocessLabelBufferSoft(tl);
+            const tlDeadline = Math.min(deadline, Date.now() + 7_000 * timeScale);
+            const tlText = await recognizeBufferSafe(
+              worker,
+              soft,
+              `${url}#tl-probe`,
+              tlDeadline
+            ).catch((e) => {
+              if (e instanceof OcrTimeoutError) return '';
+              throw e;
+            });
+            const tlScore = scoreLabelOcrText(tlText);
+            // Require a real core macro set (incl. fat or sat fat). Sparse
+            // energy+carbs+sugar hits used to short-circuit before fat OCR and
+            // left WickedGud-style packs on the category estimate path. The
+            // fat row must be in the crop: fat back-solved from energy (crop
+            // cut off above it, Troovy) would pass for the whole table.
+            if (
+              hasCoreNutritionForScore(tlScore.nutrition) &&
+              nutritionFieldCount(tlScore.nutrition) >= 5 &&
+              /\bfat\b/i.test(tlText)
+            ) {
+              console.info(
+                '[EcoHealth] top-left nutrition probe hit:',
+                url.slice(-40),
+                `fields=${nutritionFieldCount(tlScore.nutrition)}`,
+                `energy=${tlScore.nutrition.energy_kcal}`
+              );
+              return {
+                text: tlText,
+                compositionText: tlText,
+                nutritionImage: true,
+              };
+            }
+          }
+        } catch (e) {
+          if (!(e instanceof OcrTimeoutError)) {
+            console.warn('[EcoHealth] top-left probe failed:', e.message || e);
+          }
+        }
+      }
+
+      // Fast invert probe for white-on-red / white-on-magenta brand nutrition
+      // panels (WickedGud). Prefer the LEFT half — table is left, ingredients right.
+      let lightOnDarkHint = Boolean(opts.preferInvert);
+      if (
+        !lightOnDarkHint &&
+        (imageRole === 'nutrition_table' || labelImage) &&
+        !overOcrBudget(deadline)
+      ) {
+        try {
+          lightOnDarkHint = await looksLightOnDark(buffer);
+        } catch {
+          lightOnDarkHint = false;
+        }
+      }
+      let invertProbeFailed = false;
+      if (
+        lightOnDarkHint &&
+        !/#(?:label|back)-crop/i.test(url || '') &&
+        !overOcrBudget(deadline)
+      ) {
+        try {
+          let invTarget = buffer;
+          try {
+            const sharpMod = (await import('sharp')).default;
+            const meta = await sharpMod(buffer).metadata();
+            if (meta.width && meta.height && meta.width >= 400) {
+              invTarget = await sharpMod(buffer)
+                .extract({
+                  left: 0,
+                  top: 0,
+                  width: Math.floor(meta.width * 0.58),
+                  height: meta.height,
+                })
+                .jpeg({ quality: 92 })
+                .toBuffer();
+            }
+          } catch {
+            invTarget = buffer;
+          }
+          const inverted = await preprocessLabelBufferInverted(invTarget);
+          const invDeadline = Math.min(deadline, Date.now() + 8_000 * timeScale);
+          const invText = await recognizeBufferSafe(
+            worker,
+            inverted,
+            `${url}#inv-probe`,
+            invDeadline
+          ).catch((e) => {
+            if (e instanceof OcrTimeoutError) return '';
+            throw e;
+          });
+          const invScore = scoreLabelOcrText(invText);
+          if (
+            hasCoreNutritionForScore(invScore.nutrition) &&
+            nutritionFieldCount(invScore.nutrition) >= 5
+          ) {
+            console.info(
+              '[EcoHealth] invert nutrition probe hit:',
+              url.slice(-40),
+              `fields=${nutritionFieldCount(invScore.nutrition)}`,
+              `energy=${invScore.nutrition.energy_kcal}`
+            );
+            return {
+              text: invText,
+              compositionText: invText,
+              nutritionImage: true,
+            };
+          }
+          invertProbeFailed = true;
+        } catch (e) {
+          invertProbeFailed = true;
+          if (!(e instanceof OcrTimeoutError)) {
+            console.warn('[EcoHealth] invert probe failed:', e.message || e);
+          }
+        }
+      }
+
       // Start with ONE cheap flat pass — it both reads clean infographic slides
       // outright and tells us (via keywords) whether escalation is worthwhile.
       const gateDeadline = Math.min(deadline, Date.now() + GATE_PASS_MS);
@@ -657,7 +803,7 @@ export async function extractFromProductImages(images, options = {}) {
       }
 
       const hasSignal = NUTRITION_TEXT_HINT.test(flat) || sc.score >= 30;
-      let lightOnDark = Boolean(opts.preferInvert);
+      let lightOnDark = lightOnDarkHint;
       if (!hasSignal && !lightOnDark && labelImage && !overOcrBudget(deadline)) {
         try {
           lightOnDark = await looksLightOnDark(buffer);
@@ -676,7 +822,11 @@ export async function extractFromProductImages(images, options = {}) {
           imageRole === 'nutrition_table' ||
           hasSignal) &&
         labelEscalations < MAX_LABEL_ESCALATIONS &&
-        !overOcrBudget(deadline);
+        !overOcrBudget(deadline) &&
+        // Invert probe already spent ~8s on this light-on-dark slide — don't
+        // burn the rest of the request on a multi-region escalate that usually
+        // still returns fields=0 (WickedGud red panel). Move on to BOP.
+        !(invertProbeFailed && deadline - Date.now() < 12_000 * timeScale);
       if (!worthEscalate || !canEscalate) {
         return { text: flat, compositionText: flat, nutritionImage: labelImage };
       }
@@ -684,7 +834,7 @@ export async function extractFromProductImages(images, options = {}) {
       console.info('[EcoHealth] escalating image to label OCR:', url.slice(-40), `flatScore=${sc.score}`, lightOnDark ? 'lightOnDark' : '');
       const labelResult = await recognizeLabelImage(worker, buffer, url, deadline, {
         returnDetails: true,
-        backOfPack: imageRole === 'back_of_pack',
+        backOfPack: imageRole === 'back_of_pack' || imageRole === 'nutrition_table',
       });
       const labelText = labelResult.text || '';
       const labelScore = scoreLabelOcrText(labelText);
@@ -763,14 +913,16 @@ export async function extractFromProductImages(images, options = {}) {
       imageBuffers.map((b) => b.url).filter(Boolean)
     );
 
-    // Process highest-triage / invert-preferring buffers first so the real
-    // coloured label slide gets escalation budget before lifestyle shots.
+    // Process dedicated nutrition_table buffers first. Invert-preferring
+    // marketing slides (coloured light-on-dark panels) run after — they often
+    // look like labels but OCR poorly and used to starve the real FSSAI table.
+    // Preferring back_of_pack over nutrition_table used to burn the ~18s budget
+    // on manufacturer/lifestyle thumbs before juice/soda label composites ran.
     const orderedBuffers = [...imageBuffers].sort((a, b) => {
-      const invertRank = (x) => (x.preferInvert ? 0 : 1);
+      // Non-invert first; saturated brand panels (preferInvert) run after.
+      const invertRank = (x) => (x.preferInvert ? 1 : 0);
       const roleRank = (r) =>
         r === 'nutrition_table' ? 0 : r === 'back_of_pack' ? 1 : 2;
-      // Full frames before #crop/#back-crop — crops often miss macros and used
-      // to burn the per-image budget before the readable full BOP ran.
       const cropRank = (x) => (/#(?:label|back)-crop/i.test(x.url || '') ? 1 : 0);
       return (
         invertRank(a) - invertRank(b) ||
@@ -779,6 +931,14 @@ export async function extractFromProductImages(images, options = {}) {
         (b.triageScore || 0) - (a.triageScore || 0)
       );
     });
+
+    // Full-frame of the same Amazon image already covers client mid-right crops.
+    const fullFrameIds = new Set(
+      orderedBuffers
+        .filter((b) => b?.url && !/#(?:label|back)-crop/i.test(b.url))
+        .map((b) => amazonImageIdFromUrl(b.url))
+        .filter(Boolean)
+    );
 
     for (const bufImg of orderedBuffers) {
       if (overOcrBudget(deadline)) {
@@ -790,6 +950,12 @@ export async function extractFromProductImages(images, options = {}) {
       // Barcode slides carry no nutrition text — zxing decodes them in the
       // analyze route; spending a Tesseract pass here would only add latency.
       if (bufImg.imageRole === 'barcode') continue;
+      // Skip mid-right / back crops when the full frame is queued. Keep
+      // #label-crop-left — brand panels need the left table band for invert OCR.
+      if (/#(?:label-crop-midright|back-crop)/i.test(bufImg.url || '')) {
+        const cropId = amazonImageIdFromUrl(bufImg.url || '');
+        if (cropId && fullFrameIds.has(cropId)) continue;
+      }
       let buffer;
       try {
         buffer = Buffer.from(bufImg.base64, 'base64');
@@ -801,7 +967,8 @@ export async function extractFromProductImages(images, options = {}) {
 
       const labelImage =
         Boolean(bufImg.nutritionImage || bufImg.barcodeImage) ||
-        bufImg.imageRole === 'back_of_pack';
+        bufImg.imageRole === 'back_of_pack' ||
+        bufImg.imageRole === 'nutrition_table';
       ocrAttempts += 1;
       let rawText;
       let compositionText = '';
@@ -855,15 +1022,27 @@ export async function extractFromProductImages(images, options = {}) {
       applyCompositionText(state, compositionText);
       const strongLabel = state.perImageNutrition.find(
         (p) =>
-          p.confident &&
           p.nutritionImage &&
           p.nutrition?.energy_kcal > 0 &&
-          p.count >= 6 &&
-          p.rowEvidence >= 5 &&
-          p.ocrScore >= 120
+          ((p.confident &&
+            p.count >= 6 &&
+            p.rowEvidence >= 5 &&
+            p.ocrScore >= 120) ||
+            (hasCoreNutritionForScore(p.nutrition) && p.count >= 5))
       );
-      if (strongLabel) {
-        console.info('[EcoHealth] Found confident nutrition table, skipping remaining buffers');
+      const bestEnergy = Number(state.bestNutrition?.energy_kcal);
+      const beverageEnergy =
+        String(state.bestNutrition?.per || '').toLowerCase().includes('ml') &&
+        bestEnergy >= 15 &&
+        bestEnergy <= 150;
+      const coreFromBest =
+        hasCoreNutritionForScore(state.bestNutrition) &&
+        nutritionFieldCount(state.bestNutrition) >= 5 &&
+        (bestEnergy >= 150 || beverageEnergy);
+      if (strongLabel || coreFromBest) {
+        console.info(
+          '[EcoHealth] Found confident nutrition table, skipping remaining buffers'
+        );
         break;
       }
     }
@@ -943,9 +1122,15 @@ export async function extractFromProductImages(images, options = {}) {
       applyCompositionText(state, compositionText);
 
       if (
-        nutritionFieldCount(state.bestNutrition) >= 6 &&
-        state.bestRowEvidence >= 5 &&
-        isConfidentLabelNutrition(state.bestNutrition, state.combinedText)
+        (nutritionFieldCount(state.bestNutrition) >= 6 &&
+          state.bestRowEvidence >= 5 &&
+          isConfidentLabelNutrition(state.bestNutrition, state.combinedText)) ||
+        (hasCoreNutritionForScore(state.bestNutrition) &&
+          nutritionFieldCount(state.bestNutrition) >= 5 &&
+          (Number(state.bestNutrition?.energy_kcal) >= 150 ||
+            (String(state.bestNutrition?.per || '').toLowerCase().includes('ml') &&
+              Number(state.bestNutrition?.energy_kcal) >= 15 &&
+              Number(state.bestNutrition?.energy_kcal) <= 150)))
       ) {
         break;
       }

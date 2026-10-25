@@ -137,6 +137,24 @@ function normalizeIngredientToken(token) {
 
 /**
  * @param {string} token
+ * @param {string} alias
+ */
+function isNegatedAlias(token, alias) {
+  const a = alias.toLowerCase();
+  if (!a || !token.includes(a)) return false;
+  // "zero palm oil", "no palm oil", "free from palm oil", "without palm oil"
+  const re = new RegExp(
+    String.raw`(?:\b(?:no|zero|without|sans|0)\b|\bfree\s+(?:from|of)\b|\bw\s*/\s*o\b)\s+${a.replace(
+      /[.*+?^${}()|[\]\\]/g,
+      '\\$&'
+    )}\b`,
+    'i'
+  );
+  return re.test(token);
+}
+
+/**
+ * @param {string} token
  * @param {{ aliases: string[] }} entry
  */
 function matchesAlias(token, entry) {
@@ -144,7 +162,9 @@ function matchesAlias(token, entry) {
     entry.aliases.some((a) => {
       const alias = a.toLowerCase();
       if (alias.length < 4) return token === alias;
-      return token.includes(alias);
+      if (!token.includes(alias)) return false;
+      if (isNegatedAlias(token, alias)) return false;
+      return true;
     }) || matchesBareInsCode(token, entry)
   );
 }

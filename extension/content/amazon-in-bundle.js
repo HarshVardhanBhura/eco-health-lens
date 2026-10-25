@@ -120,6 +120,12 @@ function extractBarcode(selectors, doc = document) {
   const validEan = unique.filter((c) => c.length === 13 && isValidEan13(c));
   if (validEan.length) return validEan[0];
 
+  // Amazon product details often list a 12-digit UPC (Urban Platter etc.).
+  // Accept labeled UPCs even when checksum is imperfect — house codes still
+  // beat random pack-OCR digit noise for OFF lookup order.
+  const labeledUpc = unique.find((c) => c.length === 12 && /^[1-9]\d{11}$/.test(c));
+  if (labeledUpc) return labeledUpc;
+
   // Avoid random 13-digit Amazon page noise (model numbers, etc.).
   return '';
 }
@@ -347,49 +353,94 @@ async function scoreGalleryThumb(blob, meta = {}) {
       stats.avgSaturation >= 0.35;
     if (textHeavyInfographic) tableScore += 35;
     // Branded table slides with light text on a saturated background (e.g.
-    // white-on-magenta NUTRITION slides) have low b/w ratio AND moderate edges,
-    // so both rules above miss them. Sparse-but-structured + saturated = table.
+    // white-on-red WickedGud / white-on-magenta NUTRITION slides). Low b/w
+    // ratio + dense row transitions used to miss these and then the edge
+    // penalty below knocked them out of the nutrition slot entirely.
+    const rowTx = stats.maxRowTransitions || 0;
+    // True brand nutrition panels have visible light text/callouts on a coloured
+    // field. Near-black lifestyle food shots (Paper Boat juice splash) match the
+    // old sat/edge band and stole OCR slots from the real table composite.
     saturatedTableSlide =
       !textHeavyInfographic &&
       stats.avgSaturation >= 0.5 &&
+      stats.lightRatio >= 0.12 &&
       stats.edgeDensity >= 0.04 &&
-      stats.edgeDensity <= 0.13 &&
-      (stats.maxRowTransitions || 0) >= 30 &&
-      (stats.maxRowTransitions || 0) <= 70;
+      stats.edgeDensity <= 0.16 &&
+      (bw < 0.35 || (rowTx >= 25 && rowTx <= 140));
     if (saturatedTableSlide) tableScore += 30;
+    // Dense horizontal row flips (nutrition grids / callout panels) beat plain
+    // white manufacturer address pages that otherwise win on lightRatio alone.
+    if (rowTx >= 45 && rowTx <= 140 && stats.edgeDensity >= 0.04) {
+      tableScore += 28;
+    }
+    // Dark lifestyle / product-splash shots — not pack labels.
+    if (
+      stats.avgSaturation >= 0.4 &&
+      stats.lightRatio < 0.08 &&
+      stats.edgeDensity < 0.07 &&
+      !textHeavyInfographic
+    ) {
+      tableScore -= 35;
+      heroPenalty += 20;
+    }
     barcodeScore += Math.min(40, stats.barTransitions / 8);
     // A single row with dozens of dark/light flips is the bar pattern itself.
-    if ((stats.maxRowTransitions || 0) >= 30) barcodeScore += 25;
+    if (rowTx >= 30) barcodeScore += 25;
     backOfPackScore += stats.edgeDensity * 80;
     if (stats.avgSaturation < 0.45) backOfPackScore += 10;
     // Busy lifestyle / decorated-bag fronts produce huge edge density from
     // scenery or line-art patterns and steal the nutrition slot from quieter
     // white-label BOP photos (Urban Platter wheat gluten, etc.).
+    // Do NOT penalize high-saturation brand nutrition slides.
     if (
       stats.edgeDensity > 0.1 &&
       !textHeavyInfographic &&
-      !saturatedTableSlide
+      !saturatedTableSlide &&
+      stats.avgSaturation < 0.5
     ) {
       tableScore -= 45;
       heroPenalty += 15;
     }
     // Cream/white pack backs with a centered label: high light, low sat, mid gallery.
+    // Require real edge structure so plain manufacturer/FSSAI-address slides
+    // (Paper Boat) do not outrank pack+nutrition composites.
     if (
       stats.lightRatio > 0.35 &&
       stats.avgSaturation < 0.3 &&
+      stats.edgeDensity >= 0.04 &&
       galleryIndex >= 1 &&
       galleryIndex <= 4
     ) {
       tableScore += 28;
       backOfPackScore += 24;
     }
+    // Near-blank white documents (manufacturer address, legal text) — demote.
+    if (
+      stats.lightRatio > 0.65 &&
+      stats.edgeDensity < 0.035 &&
+      stats.avgSaturation < 0.25
+    ) {
+      tableScore -= 45;
+      backOfPackScore -= 15;
+    }
   }
 
   if (galleryIndex === 0) heroPenalty += 25;
-  if (galleryIndex >= 1 && galleryIndex <= 2) backOfPackScore += 22;
+  // Early non-hero thumbs often carry pack+nutrition composites (Paper Boat,
+  // soft-drink callout slides). Prefer ones that already look table-like.
+  if (galleryIndex >= 1 && galleryIndex <= 2) {
+    backOfPackScore += 22;
+    if ((stats?.maxRowTransitions || 0) >= 40 || (stats?.edgeDensity || 0) >= 0.05) {
+      tableScore += 22;
+    } else {
+      tableScore += 8;
+    }
+  }
   if (galleryIndex >= 3 && galleryIndex <= 8) tableScore += 22;
   const totalThumbs = meta.totalThumbs ?? 6;
-  if (galleryIndex >= totalThumbs - 2) barcodeScore += 35;
+  // Late thumbs are only a soft barcode hint — never enough alone to steal
+  // OCR budget from a nutrition/back-of-pack candidate.
+  if (galleryIndex >= totalThumbs - 2) barcodeScore += 12;
 
   if (/mega\s*pack|front\s*(?:of\s*)?pack|hero|lifestyle|perfect\s+snack/i.test(alt)) {
     heroPenalty += 20;
@@ -405,7 +456,9 @@ async function scoreGalleryThumb(blob, meta = {}) {
   if (heroPenalty >= 20 && tableScore < 30) roles.push('hero_lifestyle');
   if (tableScore >= 35) roles.push('nutrition_table_candidate');
   if (backOfPackScore >= 28 && tableScore < 55) roles.push('back_of_pack_candidate');
-  if (barcodeScore >= 25 || galleryIndex >= totalThumbs - 2) roles.push('barcode_candidate');
+  const strongBarcodeSignal =
+    barcodeScore >= 35 || /barcode|ean|gtin/i.test(alt) || (stats?.maxRowTransitions || 0) >= 40;
+  if (strongBarcodeSignal && tableScore < 50) roles.push('barcode_candidate');
   if (!roles.length) roles.push('unknown');
 
   return {
@@ -416,6 +469,9 @@ async function scoreGalleryThumb(blob, meta = {}) {
     roles,
     saturatedTableSlide,
     textHeavyInfographic,
+    maxRowTransitions: stats?.maxRowTransitions || 0,
+    lightRatio: stats?.lightRatio || 0,
+    edgeDensity: stats?.edgeDensity || 0,
   };
 }
 
@@ -782,12 +838,20 @@ function extractMaterials(selectors, doc = document) {
     });
   }
 
-  doc.querySelectorAll('#feature-bullets li').forEach((el) => {
-    const t = (el.textContent || '').toLowerCase();
-    if (/material|fabric|composition|cotton|polyester|leather|wood|metal|plastic|nylon|wool|linen|hemp|acrylic|spandex|silicone|steel|glass|rubber/.test(t)) {
-      parts.push(el.textContent || '');
-    }
-  });
+  doc
+    .querySelectorAll(
+      '#feature-bullets li, #productOverview_feature_div, #productFactsDesktopExpander, #productDescription, #aplus_feature_div'
+    )
+    .forEach((el) => {
+      const t = (el.textContent || '').toLowerCase();
+      if (
+        /material|fabric|composition|cotton|polyester|leather|wood|metal|plastic|nylon|wool|linen|hemp|acrylic|spandex|silicone|steel|glass|rubber|battery|lithium|aluminium|aluminum|stainless/.test(
+          t
+        )
+      ) {
+        parts.push(el.textContent || '');
+      }
+    });
 
   const blob = parts.join('\n');
   const labeled = findLabeledValue(blob, [
@@ -1074,6 +1138,40 @@ async function cropMidRightLabelBand(blob) {
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(bmp, left, top, w, h, 0, 0, w, h);
+    bmp.close();
+    const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.94));
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Left ~58% band for brand nutrition panels (table left, ingredients right).
+ * @param {Blob} blob
+ */
+async function cropLeftNutritionBand(blob) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    if (bmp.width < 400 || bmp.height < 400) {
+      bmp.close();
+      return null;
+    }
+    const w = Math.floor(bmp.width * 0.58);
+    const h = bmp.height;
+    if (w < 240) {
+      bmp.close();
+      return null;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bmp.close();
+      return null;
+    }
+    ctx.drawImage(bmp, 0, 0, w, h, 0, 0, w, h);
     bmp.close();
     const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.94));
     return out || null;
@@ -1405,29 +1503,20 @@ async function buildOcrBuffersFromCandidate(candidate, imageRole) {
 
   await pushBuf(blob, candidate.url, imageRole);
 
-  if (imageRole === 'back_of_pack') {
-    const region =
-      (await cropMidRightLabelBand(blob)) ||
-      (await cropBottomRightQuadrant(blob)) ||
-      (await cropBottomHalf(blob));
-    if (region) {
-      const boosted = await cropThenUpscaleForOcr(region);
-      await pushBuf(boosted, `${candidate.url}#back-crop-br`, 'back_of_pack');
-    }
-  } else if (
-    imageRole === 'nutrition_table' ||
-    candidate.saturatedTableSlide ||
-    candidate.textHeavyInfographic
+  // For saturated brand nutrition panels only, also send a left-band crop —
+  // the table sits on the left and full-frame OCR bleeds ingredient text.
+  if (
+    imageRole === 'nutrition_table' &&
+    candidate.saturatedTableSlide &&
+    blob.size > 0
   ) {
-    const squarePack =
-      !candidate.saturatedTableSlide &&
-      !candidate.textHeavyInfographic &&
-      (candidate.galleryIndex ?? -1) >= 1;
-    if (squarePack) {
-      const midRight = await cropMidRightLabelBand(blob);
-      if (midRight) {
-        await pushBuf(midRight, `${candidate.url}#label-crop-midright`, 'nutrition_table');
+    try {
+      const left = await cropLeftNutritionBand(blob);
+      if (left) {
+        await pushBuf(left, `${candidate.url}#label-crop-left`, 'nutrition_table');
       }
+    } catch {
+      /* full frame still queued */
     }
   }
 
@@ -1553,13 +1642,45 @@ function pickTriageOcrSlots(triage, landingImageUrl) {
     ocrCandidates.push({ pick, role });
   };
 
-  // Barcode first (reserve slots): products like Bingo Chilli only score via
-  // dedicated EAN slide → OFF. If nutrition fills the upload cap first, that
-  // slide never reaches zxing and we fall back to ingredient estimates.
-  const barcodeByScore = [...list]
-    .filter((t) => t.roles?.includes('barcode_candidate'))
-    .sort((a, b) => b.barcodeScore - a.barcodeScore);
-  for (const t of barcodeByScore.slice(0, 2)) addCandidate(t, 'barcode');
+  // Nutrition / brand panels FIRST — users need a real pack rating. Barcodes
+  // still get a slot, but must not consume the first OCR buffers on grocery
+  // listings where the red nutrition slide is the only usable label.
+  //
+  // Force early gallery thumbs (idx 1–2) before saturated-lifestyle scoring.
+  // Paper Boat / soft-drink listings put the pack+nutrition composite there;
+  // dark splash shots further down used to fill every OCR buffer first.
+  const earlyGallery = [...list]
+    .filter((t) => {
+      const idx = t.galleryIndex ?? -1;
+      return idx >= 1 && idx <= 2 && !t.roles?.includes('hero_lifestyle');
+    })
+    .sort((a, b) => b.tableScore - a.tableScore);
+  for (const t of earlyGallery) {
+    addCandidate(t, 'nutrition_table');
+  }
+
+  const nutritionByScore = [...list]
+    .filter((t) => !t.roles?.includes('hero_lifestyle'))
+    .filter(
+      (t) =>
+        t.roles?.includes('nutrition_table_candidate') ||
+        t.saturatedTableSlide ||
+        t.textHeavyInfographic
+    )
+    .sort((a, b) => {
+      const rank = (t) =>
+        (t.textHeavyInfographic ? 30 : 0) +
+        (t.saturatedTableSlide ? 20 : 0) +
+        // Prefer dense table-row structure over colour alone.
+        Math.min(30, (t.maxRowTransitions || 0) / 3) +
+        (t.tableScore || 0);
+      return rank(b) - rank(a);
+    });
+  for (const t of nutritionByScore.slice(0, 3)) {
+    addCandidate(t, 'nutrition_table');
+  }
+
+  addCandidate(nutritionPick, nutritionRole);
 
   // Always cover early non-hero gallery slots. Quiet white-label BOP photos
   // (wheat gluten, flour bags) often lose pure visual triage to busier
@@ -1567,7 +1688,7 @@ function pickTriageOcrSlots(triage, landingImageUrl) {
   const midGallery = [...list]
     .filter((t) => {
       const idx = t.galleryIndex ?? -1;
-      return idx >= 1 && idx <= 4 && !t.roles?.includes('hero_lifestyle');
+      return idx >= 1 && idx <= 5 && !t.roles?.includes('hero_lifestyle');
     })
     .sort(
       (a, b) =>
@@ -1576,23 +1697,22 @@ function pickTriageOcrSlots(triage, landingImageUrl) {
         (a.tableScore + a.backOfPackScore)
     );
   for (const t of midGallery.slice(0, 3)) {
-    // Always back_of_pack: mid-right/BR crops + barcodeImage for pack EANs.
-    addCandidate(t, 'back_of_pack');
-  }
-
-  addCandidate(nutritionPick, nutritionRole);
-
-  const nutritionByScore = [...list]
-    .filter((t) => !t.roles?.includes('hero_lifestyle'))
-    .filter((t) => t.roles?.includes('nutrition_table_candidate'))
-    .sort((a, b) => b.tableScore - a.tableScore);
-  for (const t of nutritionByScore.slice(0, 4)) {
-    const role = t.roles?.includes('back_of_pack_candidate') &&
-      !t.roles?.includes('nutrition_table_candidate')
-      ? 'back_of_pack'
-      : 'nutrition_table';
+    // Mid gallery often holds the real nutrition infographic (red/magenta
+    // brand panels). Forcing back_of_pack used to lock the image id before
+    // the nutrition slot ran — and preferInvert never got set.
+    const role =
+      t.saturatedTableSlide ||
+      t.textHeavyInfographic ||
+      t.roles?.includes('nutrition_table_candidate')
+        ? 'nutrition_table'
+        : 'back_of_pack';
     addCandidate(t, role);
   }
+
+  const barcodeByScore = [...list]
+    .filter((t) => t.roles?.includes('barcode_candidate'))
+    .sort((a, b) => b.barcodeScore - a.barcodeScore);
+  for (const t of barcodeByScore.slice(0, 1)) addCandidate(t, 'barcode');
 
   return { nutritionPick, nutritionRole, secondPick, secondRole, thirdPick, ocrCandidates };
 }
@@ -1654,10 +1774,11 @@ function pickBalancedOcrQueue(ranked, limit) {
     }
   };
 
-  // Priority 1: dedicated barcode slides (OFF lookup before heavy OCR).
-  push(barcodeOnly.slice(0, 2));
-  push(nutritionOnly.slice(0, 3));
+  // Nutrition / back-of-pack first — incomplete OFF records need a pack table,
+  // and barcode-only slots used to exhaust the buffer budget before OCR ran.
+  push(nutritionOnly.slice(0, 4));
   push(dual.slice(0, 2));
+  push(barcodeOnly.slice(0, 1));
   push(rest.slice(0, 1));
   push(ranked);
   return picked.slice(0, limit);
@@ -1674,28 +1795,27 @@ function pickBalancedOcrQueue(ranked, limit) {
  * @param {Array<{ url: string, alt: string, priority: number, nutritionImage?: boolean, barcodeImage?: boolean }>} queue
  */
 function queueNonLandingGalleryForOcr(gallerySweep, queue) {
-  // Later gallery thumbs (index 2+) are more often nutrition/ingredients/back-of-pack.
+  // Prefer likely nutrition / label thumbs first. Position alone never forces
+  // barcode-only — that used to starve the real nutrition slide of OCR budget.
   const sorted = [...gallerySweep].sort((a, b) => {
-    const ai = a.galleryIndex ?? 0;
-    const bi = b.galleryIndex ?? 0;
-    if (ai !== bi) return bi - ai;
-    return b.nutritionScore - a.nutritionScore;
+    if (b.nutritionScore !== a.nutritionScore) return b.nutritionScore - a.nutritionScore;
+    return (a.galleryIndex ?? 0) - (b.galleryIndex ?? 0);
   });
   const nonLanding = sorted.filter((i) => !i.isLanding);
-  const total = nonLanding.length;
-  for (let i = 0; i < nonLanding.length; i++) {
-    const img = nonLanding[i];
+  for (const img of nonLanding) {
     const id = amazonImageId(img.url);
     if (queue.some((q) => amazonImageId(q.url) === id)) continue;
     const idx = img.galleryIndex ?? 0;
-    // Last ~2 non-landing thumbs: treat as barcode-only (priority 1 for OFF).
-    const nearEnd = i < 2 || idx >= Math.max(0, (img.galleryIndex ?? total) - 2);
     const isBarcodeHint = /barcode|ean|gtin/i.test(img.alt || '');
-    if (nearEnd || isBarcodeHint) {
+    const looksLikeLabel =
+      img.isNutrition ||
+      img.nutritionScore >= 18 ||
+      /nutrition|ingredient|label|facts|per\s*100|fssai|back\s*of/i.test(img.alt || '');
+    if (isBarcodeHint && !looksLikeLabel) {
       queue.push({
         url: img.url,
         alt: img.alt || '',
-        priority: 7500 + Math.min(idx, 6) * 10,
+        priority: 5200 + Math.min(idx, 6) * 10,
         nutritionImage: false,
         barcodeImage: true,
         imageRole: 'barcode',
@@ -1704,10 +1824,10 @@ function queueNonLandingGalleryForOcr(gallerySweep, queue) {
       queue.push({
         url: img.url,
         alt: img.alt || '',
-        priority: 4700 + img.nutritionScore + Math.min(idx, 6) * 80,
+        priority: 5600 + img.nutritionScore + Math.min(idx, 8) * 40,
         nutritionImage: true,
         barcodeImage: false,
-        imageRole: 'nutrition_table',
+        imageRole: looksLikeLabel ? 'nutrition_table' : 'back_of_pack',
       });
     }
   }
@@ -1873,16 +1993,29 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
       /** @type {Array<object>} */
       const triageBuffers = [];
       const MAX_TRIAGE_BUFFERS = weakGallery ? 8 : 6;
-      // Priority 1: barcode-role uploads so zxing/OFF runs before nutrition OCR.
+      const MAX_UNIQUE_OCR_IMAGES = weakGallery ? 5 : 4;
+      const uniqueOcrIds = () =>
+        new Set(
+          triageBuffers
+            .filter((b) => b.imageRole !== 'barcode')
+            .map((b) => amazonImageId(b.url))
+            .filter(Boolean)
+        );
+      // Full frames first (all candidates), then optional left-crops. Lifestyle
+      // #label-crop-left pairs used to exhaust the 6-buffer cap before the real
+      // nutrition composite was uploaded.
       const orderedCandidates = [
-        ...ocrCandidates.filter((c) => c.role === 'barcode'),
         ...ocrCandidates.filter((c) => c.role !== 'barcode'),
+        ...ocrCandidates.filter((c) => c.role === 'barcode'),
       ];
       for (const { pick, role } of orderedCandidates) {
         if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
         if (clientBc && role === 'barcode') continue;
+        if (role !== 'barcode' && uniqueOcrIds().size >= MAX_UNIQUE_OCR_IMAGES) break;
         try {
-          const bufs = await buildOcrBuffersFromCandidate(pick, role);
+          // First pass: full frame only (skip saturated left-crop).
+          const pickNoCrop = { ...pick, saturatedTableSlide: false };
+          const bufs = await buildOcrBuffersFromCandidate(pickNoCrop, role);
           for (const buf of bufs) {
             if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
             if (triageBuffers.some((b) => b.url === buf.url)) continue;
@@ -1890,6 +2023,24 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
           }
         } catch (e) {
           console.warn('[EcoHealth] triage buffer failed', role, e);
+        }
+      }
+      // Second pass: left-crop only for true saturated brand panels still in set.
+      for (const { pick, role } of orderedCandidates) {
+        if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
+        if (role !== 'nutrition_table' || !pick.saturatedTableSlide) continue;
+        const id = amazonImageId(pick.url || '');
+        if (!id || !uniqueOcrIds().has(id)) continue;
+        try {
+          const bufs = await buildOcrBuffersFromCandidate(pick, role);
+          for (const buf of bufs) {
+            if (!/#label-crop-left/i.test(buf.url || '')) continue;
+            if (triageBuffers.length >= MAX_TRIAGE_BUFFERS) break;
+            if (triageBuffers.some((b) => b.url === buf.url)) continue;
+            triageBuffers.push(buf);
+          }
+        } catch {
+          /* full frame already queued */
         }
       }
       await supplementBarcodeBuffers(triageBuffers, images, {
@@ -1939,7 +2090,10 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
           if (idx === 0) continue;
           const id = amazonImageId(img.url || '');
           if (!id || triageBuffers.some((b) => amazonImageId(b.url) === id)) continue;
-          const role = idx >= Math.max(2, (images.length || 1) - 3) ? 'barcode' : 'back_of_pack';
+          // Prefer back-of-pack / nutrition over barcode-only for late gallery
+          // slots unless the alt text explicitly points at a barcode slide.
+          const isBarcodeHint = /barcode|ean|gtin/i.test(img.alt || '');
+          const role = isBarcodeHint ? 'barcode' : 'back_of_pack';
           try {
             const buf = await buildOcrBufferFromCandidate(
               {
@@ -2018,22 +2172,24 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
       return forcedBuffers;
     }
 
-    // Fallback: still prioritize barcode-only slots from gallery positions.
+    // Fallback: still prioritize mid-gallery product photos as back-of-pack /
+    // nutrition candidates so label OCR can run when triage returned nothing.
     const gallery = [...(images || [])].sort(
       (a, b) => (a.galleryIndex ?? 0) - (b.galleryIndex ?? 0)
     );
-    const midStart = Math.max(0, Math.floor(gallery.length * 0.35));
-    const midEnd = Math.min(gallery.length, Math.ceil(gallery.length * 0.9));
-    for (const img of [...gallery.slice(midStart, midEnd), ...gallery.slice(-4)]) {
+    const midStart = Math.max(0, Math.floor(gallery.length * 0.2));
+    const midEnd = Math.min(gallery.length, Math.ceil(gallery.length * 0.95));
+    for (const img of [...gallery.slice(midStart, midEnd), ...gallery.slice(1)]) {
       const id = amazonImageId(img.url);
       if (!id || queue.some((q) => amazonImageId(q.url) === id)) continue;
+      const isBarcodeHint = /barcode|ean|gtin/i.test(img.alt || '');
       queue.push({
         url: toFullResAmazonImageUrl(img.url),
         alt: img.alt || '',
-        priority: 7000,
-        nutritionImage: false,
-        barcodeImage: true,
-        imageRole: 'barcode',
+        priority: isBarcodeHint ? 7000 : 6500,
+        nutritionImage: !isBarcodeHint,
+        barcodeImage: isBarcodeHint,
+        imageRole: isBarcodeHint ? 'barcode' : 'back_of_pack',
         galleryIndex: img.galleryIndex,
       });
     }
@@ -2170,7 +2326,7 @@ async function fetchImagesForOcr(images, landingImageUrl, options = {}) {
   /** @type {Array<{ base64: string, mimeType: string, alt: string, url: string }>} */
   const buffers = [];
 
-  const maxBuffers = selectedOnly ? 2 : autoNutrition ? 6 : 3;
+  const maxBuffers = selectedOnly ? 2 : autoNutrition ? 7 : 3;
   const toFetch = selectedOnly
     ? ranked.slice(0, 1)
     : pickBalancedOcrQueue(ranked, maxBuffers);
@@ -2420,6 +2576,14 @@ function displayScore(result, phase = 'done') {
   if (result.eco) {
     if (result.eco.insufficientData || result.eco.total == null) {
       return { score: 'N/A', band: 'band-mid', label: 'No eco data', icon: '?' };
+    }
+    if (result.eco.estimated || result.estimated) {
+      return {
+        score: String(result.eco.total),
+        band: scoreBand(result.eco.total),
+        label: 'Estimated',
+        icon: '≈',
+      };
     }
     return {
       score: String(result.eco.total),

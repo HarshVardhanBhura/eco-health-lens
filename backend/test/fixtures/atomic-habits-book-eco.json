@@ -1,0 +1,14 @@
+{
+  "name": "Atomic Habits Paperback (category eco fallback)",
+  "asin": "9392512007",
+  "url": "https://www.amazon.in/dp/9392512007",
+  "category": "Books > Self-Help",
+  "title": "Atomic Habits Paperback",
+  "materialsText": "",
+  "expectedEco": {
+    "estimated": true,
+    "insufficientData": false,
+    "categoryId": "books_paper",
+    "total": { "min": 55, "max": 75 }
+  }
+}

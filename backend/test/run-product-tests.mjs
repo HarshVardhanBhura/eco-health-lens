@@ -48,9 +48,16 @@ import { matchByBarcode, matchByName, normalizeBarcode } from '../services/offIn
 import { readGalleryLabel, sharedLabelKey, galleryImageIds } from '../services/sharedLabels.js';
 import { analyzeBatch, analyzeProduct, getAnalysisJob, submitAnalysisJob } from '../routes/analyze.js';
 import { corsHeaders, isAllowedOrigin } from '../httpPolicy.js';
-import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
-import { buildHealthScore, scoreProcessing } from '../scoring/health.js';
+import { buildEcoScore } from '../scoring/eco.js';
 import { scoreMaterials } from '../scoring/materials.js';
+import {
+  detectCategoryHealth,
+  applyCategoryHealthNutrition,
+} from '../scoring/categoryHealth.js';
+import { buildHealthScore, isBeverageProduct } from '../scoring/health.js';
+import { hasCoreNutritionForScore } from '../scoring/nutritionParse.js';
+import { inferNutritionFromIngredients } from '../scoring/ingredientInference.js';
+import { scoreProcessing } from '../scoring/health.js';
 
 const LIVE = process.argv.includes('--live');
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
@@ -88,6 +95,109 @@ function check(context, field, actual, expected) {
   } else {
     failed++;
     failures.push(`${context} — ${field}: got ${actual}, expected ${want}`);
+  }
+}
+
+/**
+ * Eco assertions for one listing: composition first, category estimate as fallback.
+ * @param {string} context
+ * @param {object} product
+ */
+function checkEcoExpectation(context, product) {
+  const exp = product.expectedEco;
+  const eco = buildEcoScore({
+    title: product.title || product.name,
+    category: product.category || '',
+    materialsText: product.materialsText || '',
+    ingredientsText: product.ingredientsText || '',
+  });
+  if (Boolean(eco.estimated) === Boolean(exp.estimated)) passed++;
+  else {
+    failed++;
+    failures.push(
+      `${context} / eco — estimated got ${eco.estimated}, expected ${exp.estimated}`
+    );
+  }
+  if (Boolean(eco.insufficientData) === Boolean(exp.insufficientData)) passed++;
+  else {
+    failed++;
+    failures.push(
+      `${context} / eco — insufficientData got ${eco.insufficientData}, expected ${exp.insufficientData}`
+    );
+  }
+  if (exp.categoryId) {
+    if (eco.categoryId === exp.categoryId) passed++;
+    else {
+      failed++;
+      failures.push(
+        `${context} / eco — categoryId got ${eco.categoryId}, expected ${exp.categoryId}`
+      );
+    }
+  }
+  if (exp.total) {
+    check(`${context} / eco`, 'total', eco.total, exp.total);
+  }
+}
+
+/**
+ * Health assertions for a food listing with no readable label: the category
+ * estimate has to fill in macros so the score is publishable, not "no data".
+ * @param {string} context
+ * @param {object} product
+ */
+function checkHealthCategoryExpectation(context, product) {
+  const exp = product.expectedHealthCategory;
+  const merged = {
+    title: product.title || product.name,
+    category: product.category || '',
+    ingredientsText: product.ingredientsText || '',
+    nutrition: null,
+    nutritionInferred: false,
+  };
+  const profile = detectCategoryHealth(merged);
+  if (profile?.id === exp.id) passed++;
+  else {
+    failed++;
+    failures.push(
+      `${context} / health-category — id got ${profile?.id}, expected ${exp.id}`
+    );
+  }
+  if (profile) applyCategoryHealthNutrition(merged, profile, []);
+  const health = buildHealthScore(merged, scoreAdditives(merged.ingredientsText || ''));
+  const hasCore = hasCoreNutritionForScore(merged.nutrition);
+  // Mirror analyze.js: inferred category macros clear insufficientData.
+  const insufficient = !hasCore && !merged.nutritionInferred;
+  if (Boolean(merged.nutritionInferred) === Boolean(exp.estimated)) passed++;
+  else {
+    failed++;
+    failures.push(
+      `${context} / health-category — estimated got ${merged.nutritionInferred}, expected ${exp.estimated}`
+    );
+  }
+  if (insufficient === Boolean(exp.insufficientData)) passed++;
+  else {
+    failed++;
+    failures.push(
+      `${context} / health-category — insufficientData got ${insufficient}, expected ${exp.insufficientData}`
+    );
+  }
+  if (exp.total) {
+    check(`${context} / health-category`, 'total', health.total, exp.total);
+  }
+}
+
+/**
+ * Fixtures with a `products` array cover one listing per product class instead
+ * of one label per file — breadth across categories rather than OCR depth.
+ * @param {object} fixture
+ */
+function runCategoryMatrix(fixture) {
+  for (const product of fixture.products) {
+    const before = failed;
+    if (product.expectedEco) checkEcoExpectation(product.name, product);
+    if (product.expectedHealthCategory) checkHealthCategoryExpectation(product.name, product);
+    const status = failed === before ? 'ok  ' : 'FAIL';
+    console.log(`      [${status}] ${product.name}`);
   }
 }
 
@@ -171,6 +281,10 @@ async function runOcrSamples(fixture) {
       );
     }
   }
+
+  if (fixture.expectedEco) checkEcoExpectation(fixture.name, fixture);
+
+  if (fixture.expectedHealthCategory) checkHealthCategoryExpectation(fixture.name, fixture);
 }
 
 function runGenericOcrQualityTests() {
@@ -629,6 +743,15 @@ function runEstimateSanityTests() {
       failures.push(`estimates — ${label}`);
     }
   };
+  const chocolateCrumb = 'Grocery & Gourmet Foods > Chocolates';
+  expect('"Chocolates" crumb is not a drink', !isBeverageProduct({ category: chocolateCrumb, title: 'Dark Chocolate 55%' }));
+  expect('soft-drink crumb is a drink', isBeverageProduct({ category: 'Grocery & Gourmet Foods > Beverages > Soft Drinks', title: 'Thums Up 750ml' }));
+  expect('cola title is a drink', isBeverageProduct({ category: '', title: 'Coca-Cola Original Taste 750ml' }));
+  expect(
+    '"Chocolates" crumb picks the chocolate profile',
+    detectCategoryHealth({ category: chocolateCrumb, title: 'Brand Bar 40g' })?.id === 'chocolate_confectionery'
+  );
+
   const trailMix = inferNutritionFromIngredients(
     'Almonds (30%), cashews (25%), raisins (20%), sugar (10%), salt, edible vegetable oil',
     200
@@ -721,7 +844,7 @@ function runNutritionScoreTests() {
   expect('a serve-first table reads its per-100 g column', parseBestNutritionBlock(serveFirst)?.energy_kcal === 500);
   const droppedDecimal =
     'NUTRITION INFORMATION per 100g\nEnergy (kcal) 526\nProtein (g) 5.6\nCarbohydrate (g) 61.2\nTotal Sugars (g) 60\nTotal Fat (g) 29.5\nSaturated fat (g) 13.8\nSodium (mg) 758.8';
-  expect('a whole-number sugar among decimals is not read as printed', !parseBestNutritionBlock(droppedDecimal)?._printedColumn);
+  expect('a whole-number sugar among decimals still gets repaired', parseBestNutritionBlock(droppedDecimal)?.sugar_g !== 60);
 
   // Labels print sodium; the score counts it as salt and shows it as printed.
   const chips = {
@@ -1177,6 +1300,164 @@ function runMaterialCompositionTests() {
   expect('a name match is not called a barcode match', byName.rationale.some((r) => /matched by brand and product name/.test(r.text)));
 }
 
+function runEcoFallbackTests() {
+  const powerBank = buildEcoScore({
+    title: 'Ambrane 50000mAh Powerbank Stylo Max',
+    category: 'Electronics > Power Banks',
+    materialsText: '',
+  });
+  if (
+    powerBank.total != null &&
+    powerBank.estimated === true &&
+    !powerBank.insufficientData &&
+    powerBank.total < 50 &&
+    powerBank.total >= 35
+  ) {
+    passed++;
+  } else {
+    failed++;
+    failures.push(
+      `eco fallback power bank — got total=${powerBank.total} estimated=${powerBank.estimated}`
+    );
+  }
+
+  const powerStation = buildEcoScore({
+    title: 'EF ECOFLOW Portable Power Station',
+    category: 'Electronics > Portable Power Stations',
+    materialsText: '',
+  });
+  if (
+    powerStation.total != null &&
+    powerStation.estimated === true &&
+    !powerStation.insufficientData &&
+    powerStation.total < 50 &&
+    powerStation.total >= 35
+  ) {
+    passed++;
+  } else {
+    failed++;
+    failures.push(
+      `eco fallback power station — got total=${powerStation.total} estimated=${powerStation.estimated}`
+    );
+  }
+
+  const book = buildEcoScore({
+    title: 'Atomic Habits Paperback',
+    category: 'Books > Self-Help',
+    materialsText: '',
+  });
+  if (
+    book.total != null &&
+    book.estimated === true &&
+    !book.insufficientData &&
+    book.total >= 50
+  ) {
+    passed++;
+  } else {
+    failed++;
+    failures.push(`eco fallback book — got total=${book.total} estimated=${book.estimated}`);
+  }
+
+  const scissors = buildEcoScore({
+    title: 'ESPERO Multi Purpose Kitchen Scissors',
+    category: 'Home & Kitchen > Kitchen Tools',
+    materialsText: 'Material: Stainless Steel',
+  });
+  const scissorsMaterials = scoreMaterials({
+    title: 'ESPERO Multi Purpose Kitchen Scissors',
+    materialsText: 'Material: Stainless Steel',
+  });
+  if (
+    scissors.total != null &&
+    scissors.estimated !== true &&
+    !scissors.insufficientData &&
+    scissorsMaterials &&
+    scissors.total >= 65
+  ) {
+    passed++;
+  } else {
+    failed++;
+    failures.push(
+      `eco material scissors — got total=${scissors.total} estimated=${scissors.estimated}`
+    );
+  }
+
+  // Catch-all: ANY titled listing without materials must still score (never N/A).
+  const randoms = [
+    { title: 'Yoga Mat Non Slip', category: 'Sports & Outdoors' },
+    { title: 'Something Weird Widget XYZ', category: '' },
+    { title: 'Car Phone Mount', category: 'Car & Motorbike > Accessories' },
+    { title: 'Moisturizer Cream 50ml', category: 'Beauty > Skin Care' },
+  ];
+  for (const r of randoms) {
+    const eco = buildEcoScore({ ...r, materialsText: '' });
+    if (eco.total != null && eco.estimated === true && !eco.insufficientData) passed++;
+    else {
+      failed++;
+      failures.push(
+        `eco catch-all ${r.title} — got total=${eco.total} estimated=${eco.estimated} insufficient=${eco.insufficientData}`
+      );
+    }
+  }
+}
+
+function runHealthCategoryFallbackTests() {
+  const noodles = detectCategoryHealth({
+    title: 'WickedGud Korean Instant Noodles | Fiery 2X Spicy',
+    category: 'Grocery & Gourmet Foods > Pasta & Noodles > Instant Noodles',
+  });
+  if (noodles?.id === 'instant_noodles') passed++;
+  else {
+    failed++;
+    failures.push(`health category noodles — got ${noodles?.id}`);
+  }
+
+  const chips = detectCategoryHealth({
+    title: "Lay's Classic Salted Potato Chips",
+    category: 'Grocery & Gourmet Foods > Snacks & Sweets > Chips',
+  });
+  if (chips?.id === 'chips_namkeen') passed++;
+  else {
+    failed++;
+    failures.push(`health category chips — got ${chips?.id}`);
+  }
+
+  // No match for non-packaged / unknown foods — leave insufficient rather than inventing.
+  const unknown = detectCategoryHealth({
+    title: 'Specialty Single-Estate Olive Oil 500ml',
+    category: 'Grocery & Gourmet Foods > Oils',
+  });
+  if (!unknown) passed++;
+  else {
+    failed++;
+    failures.push(`health category olive oil — unexpected match ${unknown.id}`);
+  }
+
+  // End-to-end: applying category macros should produce a scorable health total.
+  const merged = {
+    title: 'Yippee Magic Masala Instant Noodles',
+    category: 'Instant Noodles',
+    ingredientsText: '',
+  };
+  const profile = detectCategoryHealth(merged);
+  applyCategoryHealthNutrition(merged, profile, []);
+  const health = buildHealthScore(merged, scoreAdditives(''));
+  if (
+    merged.nutritionInferred &&
+    hasCoreNutritionForScore(merged.nutrition) &&
+    health.total != null &&
+    health.total >= 15 &&
+    health.total <= 75
+  ) {
+    passed++;
+  } else {
+    failed++;
+    failures.push(
+      `health category apply — total=${health.total} inferred=${merged.nutritionInferred}`
+    );
+  }
+}
+
 /**
  * @param {string} url
  * @returns {Promise<Buffer>}
@@ -1245,18 +1526,49 @@ async function runLive(fixture) {
       const buf = await download(liveImages.nutrition);
       const worker = await createWorker('eng');
       let text;
+      let consensusNutrition = null;
       try {
         await worker.setParameters({ tessedit_pageseg_mode: '6' });
-        text = await recognizeLabelImage(
+        const detail = await recognizeLabelImage(
           worker,
           buf,
           liveImages.nutrition,
-          Date.now() + 60_000
+          Date.now() + 60_000,
+          { returnDetails: true }
         );
+        text = detail?.text || detail || '';
+        consensusNutrition = detail?.consensusNutrition || null;
       } finally {
         await worker.terminate();
       }
-      const parsed = parseNutritionTable(text || '');
+      // Mirror production: consensus fills fields the winning text still misses
+      // (e.g. Mad Angles sugar recovered on a soft/invert pass).
+      let parsed = parseNutritionTable(typeof text === 'string' ? text : '');
+      if (parsed && consensusNutrition) {
+        const primaryEnergy = Number(parsed.energy_kcal);
+        const consensusEnergy = Number(consensusNutrition.energy_kcal);
+        const energyOk =
+          !Number.isFinite(consensusEnergy) ||
+          !Number.isFinite(primaryEnergy) ||
+          Math.abs(primaryEnergy - consensusEnergy) <= Math.max(15, primaryEnergy * 0.04);
+        if (energyOk) {
+          parsed = { ...consensusNutrition, ...parsed };
+          if (parsed.sugar_g == null && consensusNutrition.sugar_g != null) {
+            parsed.sugar_g = consensusNutrition.sugar_g;
+          }
+          if (parsed.carbs_g == null && consensusNutrition.carbs_g != null) {
+            const c = Number(consensusNutrition.carbs_g);
+            if (c >= 5) parsed.carbs_g = consensusNutrition.carbs_g;
+          }
+          if (parsed.fat_g == null && consensusNutrition.fat_g != null) {
+            const f = Number(consensusNutrition.fat_g);
+            if (f >= 5) parsed.fat_g = consensusNutrition.fat_g;
+          }
+          if (parsed.protein_g == null && consensusNutrition.protein_g != null) {
+            parsed.protein_g = consensusNutrition.protein_g;
+          }
+        }
+      }
       for (const [field, expected] of Object.entries(liveExpected.nutrition)) {
         check(`${context} OCR`, field, parsed?.[field], expected);
       }
@@ -1306,10 +1618,17 @@ await runBatchAndJobTests();
 await runOcrMemoTests();
 await runCompositionMergeTest();
 runMaterialCompositionTests();
+runEcoFallbackTests();
+runHealthCategoryFallbackTests();
 
 for (const file of files) {
   const fixture = JSON.parse(readFileSync(join(FIXTURES_DIR, file), 'utf8'));
   const before = failed;
+  if (Array.isArray(fixture.products)) {
+    console.log(`  ${fixture.name} — ${fixture.products.length} products`);
+    runCategoryMatrix(fixture);
+    continue;
+  }
   await runOcrSamples(fixture);
   if (LIVE) await runLive(fixture);
   const status = failed === before ? 'ok  ' : 'FAIL';

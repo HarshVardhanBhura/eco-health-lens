@@ -30,6 +30,20 @@ function scoreBand(score) {
   return 'band-high';
 }
 
+/**
+ * Apply red/orange/green score coloring to match the injected page badge.
+ * @param {HTMLElement | null} el
+ * @param {number | null | undefined} score
+ * @param {{ na?: boolean }} [opts]
+ */
+function applyScoreCircleBand(el, score, opts = {}) {
+  if (!el) return;
+  el.classList.remove('band-low', 'band-mid', 'band-high');
+  if (opts.na) return;
+  const band = scoreBand(score);
+  if (band) el.classList.add(band);
+}
+
 /** @type {HTMLElement | null} */
 let activeGradePill = null;
 
@@ -516,6 +530,7 @@ function render(result) {
     healthTotal.textContent = insufficient ? '—' : String(result.health.total);
     healthTotal.classList.toggle('score-na', insufficient);
     healthTotal.classList.toggle('score-estimated', estimated);
+    applyScoreCircleBand(healthTotal, result.health.total, { na: insufficient });
 
     const labelEl = $('health-score-label');
     const hintEl = $('health-variant-hint');
@@ -565,9 +580,12 @@ function render(result) {
           result.enrichment?.nutritionSource === 'whole_food_db' ||
           (result.enrichment?.nutritionSource === 'usda' &&
             /typical values for/i.test(result.message || ''));
+        const categoryEstimate = result.enrichment?.nutritionSource === 'category_estimate';
         hintEl.textContent = wholeFood
           ? 'Typical values for this whole food (reference data) — not this pack’s nutrition label. Treat as approximate.'
-          : 'Estimated from the ingredient list (no official nutrition table found) — treat as approximate.';
+          : categoryEstimate
+            ? 'Estimated from typical values for this product type (no pack nutrition found) — treat as approximate.'
+            : 'Estimated from the ingredient list (no official nutrition table found) — treat as approximate.';
       } else {
         hintEl?.classList.add('hidden');
       }
@@ -616,9 +634,21 @@ function render(result) {
   if (result.eco) {
     $('eco-section').classList.remove('hidden');
     const noEcoScore = result.eco.insufficientData || result.eco.total == null;
-    $('eco-total').textContent = noEcoScore ? 'N/A' : String(result.eco.total);
-    $('eco-total').classList.toggle('eco-na', noEcoScore);
+    const estimatedEco = Boolean(result.eco.estimated || result.estimated) && !noEcoScore;
+    const ecoTotal = $('eco-total');
+    ecoTotal.textContent = noEcoScore ? 'N/A' : String(result.eco.total);
+    ecoTotal.classList.toggle('eco-na', noEcoScore);
+    ecoTotal.classList.toggle('score-estimated', estimatedEco);
+    applyScoreCircleBand(ecoTotal, result.eco.total, { na: noEcoScore });
     const eg = $('eco-grade');
+    const ecoLabel = document.querySelector('#eco-section .score-label');
+    if (ecoLabel) {
+      ecoLabel.textContent = noEcoScore
+        ? 'Eco score unavailable'
+        : estimatedEco
+          ? 'Eco score (estimated)'
+          : 'Eco score';
+    }
     if (noEcoScore || !result.eco.grade) {
       eg.textContent = noEcoScore ? 'No score' : '';
       eg.classList.add('hidden');
