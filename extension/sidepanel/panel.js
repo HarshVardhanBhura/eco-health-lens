@@ -495,8 +495,13 @@ function render(result) {
     else if (en.barcodesTried?.length)
       sourceBits.push(`Open Food Facts: no match (${en.barcodesTried.length} barcode(s) tried)`);
   }
-  if (en?.ocrRan) sourceBits.push(`Pack images OCR: ${en.ocrImageCount || 0} read`);
-  else if (en && en.nutritionSource === 'ingredient_estimate')
+  if (en?.ocrRan) {
+    sourceBits.push(
+      en.ocrOnDevice
+        ? `Pack images read on this device: ${en.ocrImageCount || 0}`
+        : `Pack images OCR: ${en.ocrImageCount || 0} read`
+    );
+  } else if (en && en.nutritionSource === 'ingredient_estimate')
     sourceBits.push('Pack images OCR: could not read label');
   if (en?.nutritionSource === 'label_ocr' && en.parsedNutrition) {
     const p = en.parsedNutrition;

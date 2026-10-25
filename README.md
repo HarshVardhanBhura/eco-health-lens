@@ -145,6 +145,19 @@ doesn't print (often fibre), and the label's sodium stands over the record's sal
 the barcode has already found a record. A Tesseract read still defers to the record, since
 Tesseract can be confidently wrong.
 
+**On the user's device.** Where the GPU supports WebGPU with fp16 shaders, the extension reads
+label photos itself before the server does: PaddleOCR (PP-OCRv4, fp16) on ONNX Runtime Web's
+WebGPU backend, in an offscreen document holding a sandboxed page (`extension/ocr/`, built by
+`scripts/ocr/`). It sends each photo's text lines with the
+request, and the server parses them with the same pipeline as its own PaddleOCR reads
+(`extractFromBrowserReads`, `backend/services/browserLabelReads.js`), so production gets
+PaddleOCR-quality reads even where the server runs Tesseract. On the 10 label photos it reads 40 of
+42 known values (the two misses: Mad Angles' sugar and Paper Boat's energy), in 0.3–1 s a photo on
+an RTX 5070 laptop GPU and about 4 s on a Radeon 610M integrated one. The photos are still uploaded, for the server's barcode decoding (Chrome on
+Windows and Linux has no barcode formats in `BarcodeDetector`). Elsewhere, or when a read fails,
+the server reads the label as before. A read made on the device is client input: it only shapes
+that request's result, never the shared label reads, and results are cached by the whole request.
+
 PaddleOCR needs memory: a pass peaks near 600 MB with ONNX Runtime's memory arena off, which it
 is below 6 GB, and near 1.5 GB with it on (about 1.7× faster). `onnxruntime-node` adds ~300 MB to
 `node_modules`. Because of the memory, `OCR_ENGINE=auto` keeps Render's free tier on Tesseract;
@@ -161,9 +174,13 @@ Icons are written to `extension/icons/`.
 
 ### 3. Chrome
 
-1. `chrome://extensions` → **Developer mode**
-2. **Load unpacked** → select the `extension` folder
-3. Open an Amazon India product: `https://www.amazon.in/dp/ASIN`
+1. Build the on-device OCR engine (once, and after changing `scripts/ocr/`), from the repo root:
+   `npm install` then `npm run build:ocr` (writes `extension/ocr/vendor/`, about 36 MB; the models
+   in `extension/ocr/models/` are committed, and `npm run make:ocr-models` regenerates them with
+   Python, `pip install onnx onnxconverter-common`)
+2. `chrome://extensions` → **Developer mode**
+3. **Load unpacked** → select the `extension` folder
+4. Open an Amazon India product: `https://www.amazon.in/dp/ASIN`
 
 Wait ~1–2s for the badge; click it to open the **side panel**.
 
@@ -187,7 +204,8 @@ Logic lives in `extension/shared/config.js` (`update_url` detection + optional o
 npm run package:extension
 ```
 
-Upload `dist/ecohealth-lens-extension.zip` (production API baked in).
+Upload `dist/ecohealth-lens-extension.zip` (production API baked in). It builds the on-device OCR
+engine into the zip first (about 17 MB zipped, 44 MB installed), so run `npm install` once before.
 
 **Local dev:** keep using Load unpacked on the `extension/` folder and run `node server.js` in `backend/`.
 

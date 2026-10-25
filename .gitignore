@@ -9,3 +9,5 @@ backend/data/tmp-*/
 .env
 ecohealth-lens-*.zip
 dist/
+# Built by scripts/ocr/build-ocr.mjs (npm run build:ocr).
+extension/ocr/vendor/

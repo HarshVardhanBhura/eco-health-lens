@@ -2786,6 +2786,47 @@ async function requestAnalysisWithRetry(payload, forceRefresh = false) {
   return result;
 }
 
+/**
+ * Read the pack photos on this device (the service worker's on-device OCR:
+ * PaddleOCR on WebGPU), so the server parses their text instead of reading the
+ * uploads itself. Null where this device can't (no WebGPU with fp16 shaders)
+ * or the read fails: the server then reads the label from the uploads, as before.
+ * @param {Array<{ base64?: string, mimeType?: string, url?: string, imageRole?: string }> | undefined} buffers
+ */
+async function readLabelsOnDevice(buffers) {
+  // Full frames only: the crops and barcode slides are for the server's
+  // Tesseract and barcode passes.
+  /** @type {Map<string, object>} what the server orders and weighs the photos by */
+  const hints = new Map();
+  const photos = [];
+  for (const b of buffers || []) {
+    if (!b?.base64 || b.imageRole === 'barcode' || (b.url || '').includes('#')) continue;
+    const id = amazonImageId(b.url || '');
+    if (!id || hints.has(id)) continue;
+    hints.set(id, {
+      imageRole: b.imageRole || null,
+      labelImage: Boolean(b.nutritionImage || b.barcodeImage),
+      preferInvert: Boolean(b.preferInvert),
+      triageScore: b.triageScore || 0,
+    });
+    photos.push({ id, base64: b.base64, mimeType: b.mimeType || 'image/jpeg' });
+  }
+  if (!photos.length) return null;
+  const started = Date.now();
+  const answer = await sendRuntimeMessage({ type: 'READ_LABELS_ON_DEVICE', photos });
+  if (!answer?.ok) {
+    console.info('[EcoHealth] label not read on this device:', answer?.reason || 'no answer', '— the server reads it');
+    return null;
+  }
+  const read = answer.photos.filter((p) => !p.error);
+  console.info('[EcoHealth] label photos read on this device:', read.length, `in ${Date.now() - started} ms`);
+  if (!read.length) return null;
+  return {
+    engine: answer.engine,
+    photos: read.map((p) => ({ imageId: p.id, ...hints.get(p.id), width: p.width, height: p.height, lines: p.lines })),
+  };
+}
+
 /** Longest a product page waits for its pack-label read. */
 const DEEP_ANALYSIS_MAX_MS = 6 * 60_000;
 
@@ -2908,6 +2949,9 @@ async function runAnalysis(forceRefresh) {
   if (richPageData) {
     console.info('[EcoHealth] page already has nutrition + ingredients — skipping gallery OCR');
   }
+  // Start the on-device label reader while the page-text score and the gallery
+  // triage run, so it's ready when the label photos are.
+  if (fetchOcrImages && !richPageData) sendRuntimeMessage({ type: 'OCR_WARMUP' });
   // Phase 1: page text + Amazon barcode → Open Food Facts (no image upload).
   let result = await requestAnalysisWithRetry(
     stripImagesForQuickAnalyze(payload),
@@ -2984,6 +3028,8 @@ async function runAnalysis(forceRefresh) {
           payload.productImageBuffers.map((b) => amazonImageId(b.url)).filter(Boolean).join(', ')
         );
       }
+      const onDevice = await readLabelsOnDevice(payload.productImageBuffers);
+      if (onDevice) payload.browserLabelReads = onDevice;
       // A manual retry also makes the server re-read the label.
       if (forceRefresh) payload.forceRefresh = true;
       const phase2Result = await requestDeepAnalysis(payload);
@@ -3141,6 +3187,8 @@ function startLandingImageWatcher(selectors) {
           'buffers',
           freshPayload.productImageBuffers?.length ?? 0
         );
+        const onDevice = await readLabelsOnDevice(freshPayload.productImageBuffers);
+        if (onDevice) freshPayload.browserLabelReads = onDevice;
       }
 
       // Provisional: don't overwrite the panel until the quality guard accepts it.

@@ -1,8 +1,10 @@
 /**
- * Build a Chrome Web Store zip with production API URL baked in.
+ * Build a Chrome Web Store zip with production API URL baked in, and the
+ * on-device OCR engine built into it (scripts/ocr/build-ocr.mjs; needs
+ * `npm install` in the repo root first).
  * Usage: node scripts/package-extension.mjs
  */
-import { cpSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
@@ -11,6 +13,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = join(root, 'dist');
 const extOut = join(distDir, 'extension');
 const zipPath = join(distDir, 'ecohealth-lens-extension.zip');
+
+execSync(`node "${join(root, 'scripts', 'ocr', 'build-ocr.mjs')}"`, { stdio: 'inherit' });
 
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(extOut, { recursive: true });
@@ -39,5 +43,5 @@ if (isWin) {
   execSync(`cd "${extOut}" && zip -r "${zipPath}" .`, { stdio: 'inherit' });
 }
 
-console.log('Store zip:', zipPath);
+console.log('Store zip:', zipPath, `(${(statSync(zipPath).size / 1048576).toFixed(1)} MB)`);
 console.log('API: production (Render) — upload this zip to Chrome Web Store.');

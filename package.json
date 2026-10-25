@@ -2,6 +2,13 @@
   "name": "ecohealth-lens",
   "private": true,
   "scripts": {
+    "build:ocr": "node scripts/ocr/build-ocr.mjs",
+    "make:ocr-models": "node scripts/ocr/make-models.mjs",
     "package:extension": "node scripts/package-extension.mjs"
+  },
+  "devDependencies": {
+    "@gutenye/ocr-browser": "1.4.9",
+    "esbuild": "0.28.2",
+    "onnxruntime-web": "1.30.0"
   }
 }

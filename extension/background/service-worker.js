@@ -3,6 +3,7 @@
  */
 
 import { getApiBaseUrl, getApiMode, API_BASE_URL_OVERRIDE_KEY } from '../shared/config.js';
+import { closeOnDeviceOcr, readLabelsOnDevice, warmUpOnDeviceOcr } from './on-device-ocr.js';
 
 /** Product-page analyses (may include pack-label OCR). */
 const CACHE_PREFIX = 'analysis:v90:';
@@ -258,7 +259,7 @@ async function getStoredResults(asins) {
  */
 function panelPayload(payload) {
   if (!payload) return payload;
-  const { productImageBuffers, productImageClarity, ...rest } = payload;
+  const { productImageBuffers, productImageClarity, browserLabelReads, ...rest } = payload;
   return rest;
 }
 
@@ -503,6 +504,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'WAKE_BACKEND') {
     wakeBackend().then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
     return true;
+  }
+
+  // On-device label reading (on-device-ocr.js); the content script falls back
+  // to the server's read when the answer isn't ok.
+  if (message.type === 'READ_LABELS_ON_DEVICE' && Array.isArray(message.photos)) {
+    readLabelsOnDevice(message.photos)
+      .then(sendResponse)
+      .catch((e) => sendResponse({ ok: false, reason: 'failed', error: String(e?.message || e) }));
+    return true;
+  }
+
+  if (message.type === 'OCR_WARMUP') {
+    warmUpOnDeviceOcr().catch(() => {});
+    return false;
+  }
+
+  if (message.type === 'OCR_OFFSCREEN_IDLE') {
+    closeOnDeviceOcr();
+    return false;
   }
 
   if (message.type === 'ANALYZE_PRODUCT') {

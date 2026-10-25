@@ -1,6 +1,6 @@
 # Privacy Policy — EcoHealth Lens
 
-**Last updated:** October 23, 2026
+**Last updated:** October 25, 2026
 
 EcoHealth Lens ("the Extension") is a browser extension that displays informational
 health and environmental ("eco") scores for products on Amazon India — on product
@@ -16,7 +16,10 @@ on the page, and the product's images — and sends it to our backend service so
 can be analyzed and matched against public databases (for example, Open Food
 Facts). For packaged food, the Extension may download the product's gallery images
 from Amazon's image servers and send them to our backend so the pack label
-(nutrition table, ingredients, barcode) can be read. The backend returns a health
+(nutrition table, ingredients, barcode) can be read. Where your device's graphics
+hardware supports it, the Extension reads the pack label on your device first and
+sends the text it read along with the images, which the backend still uses to read
+barcodes. The backend returns a health
 score, nutrition breakdown, ingredient highlights, and an eco-impact estimate, which
 the Extension shows next to the product and in the browser side panel.
 
