@@ -15,6 +15,7 @@ import {
 } from '../scoring/nutritionParse.js';
 import { sanitizeIngredientsText } from '../scoring/ingredients.js';
 import { extractFromProductImages } from './imageOcr.js';
+import { BROWSER_OCR_ENGINE } from './browserLabelReads.js';
 
 /**
  * Merge page payload with Open Food Facts enrichment.
@@ -79,12 +80,12 @@ export async function mergeProductData(page, offProduct, imageData = null) {
   const hasOffNutrients = Object.keys(offDefined).some((k) => k !== 'per');
   const offHasCore = hasCoreNutritionForScore(offDefined);
   const existingHasCore = hasCoreNutritionForScore(merged.nutrition);
-  // A confident PaddleOCR read of this pack's own label outranks the record,
-  // which can be out of date or scaled up from a small serving; the record
-  // only fills what the label doesn't print. A Tesseract read still defers to
-  // the record: those can be confidently wrong.
+  // A confident PaddleOCR read of this pack's own label (by the server, or on
+  // the user's device) outranks the record, which can be out of date or scaled
+  // up from a small serving; the record only fills what the label doesn't print.
+  // A Tesseract read still defers to the record: those can be confidently wrong.
   const labelWins =
-    imageData?.nutritionEngine === 'paddle' &&
+    (imageData?.nutritionEngine === 'paddle' || imageData?.nutritionEngine === BROWSER_OCR_ENGINE) &&
     Boolean(imageData.nutritionConfident) &&
     Boolean(merged.nutrition?._fromImage) &&
     !merged.nutrition?._fromPage &&

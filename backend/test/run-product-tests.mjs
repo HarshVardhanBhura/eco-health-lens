@@ -38,7 +38,8 @@ import {
 } from '../services/labelOcr.js';
 import { createMemoizedOcrWorker, createOcrMemo } from '../services/ocrMemo.js';
 import { mergeProductData } from '../services/merge.js';
-import { isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
+import { extractFromBrowserReads, isAllowedImageUrl, pickResultBarcode } from '../services/imageOcr.js';
+import { BROWSER_OCR_ENGINE, parseBrowserLabelReads } from '../services/browserLabelReads.js';
 import { cacheKey, setCached } from '../services/cache.js';
 import { createOcrLimiter } from '../services/ocrLimiter.js';
 import { cgroupCpuShare, cgroupMemoryLimit } from '../services/ocrTiming.js';
@@ -1092,6 +1093,83 @@ async function runBatchAndJobTests() {
   expect('unknown job id', getAnalysisJob('00000000-0000-0000-0000-000000000000') === null);
 }
 
+/**
+ * Pack labels read on the user's device by the extension: checked, parsed as
+ * the server parses its own PaddleOCR reads, and used for that request only.
+ */
+async function runBrowserLabelReadTests() {
+  const expect = (label, ok) => {
+    if (ok) passed++;
+    else {
+      failed++;
+      failures.push(`browser label reads — ${label}`);
+    }
+  };
+  // Real reads by the extension's engine (scripts/ocr/engine.js) of 10 label photos.
+  const data = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'data', 'browser-label-reads.json'), 'utf8'));
+  const reads = (photos) => ({ engine: data.engine, photos });
+
+  const box = [[0, 0], [100, 0], [100, 20], [0, 20]];
+  expect('another engine’s reads are ignored', parseBrowserLabelReads({ engine: { name: 'tesseract' }, photos: data.photos }) === null);
+  expect('no photos, no reads', parseBrowserLabelReads(reads([])) === null);
+  const checked = parseBrowserLabelReads(
+    reads([
+      { imageId: 'not an id!', lines: [{ text: 'x', box }] },
+      {
+        imageId: '71lzv7YikvL',
+        imageRole: 'admin',
+        lines: [
+          { text: 'Energy 100 kcal', box },
+          { text: 'impossible box', box: [[0, 0], [1e9, 0], [1, 1], [0, 1]] },
+          { text: 'y'.repeat(1000), box },
+        ],
+      },
+      { imageId: '71lzv7YikvL', lines: [{ text: 'the same photo again', box }] },
+    ])
+  );
+  expect('a photo needs one Amazon image id', checked.photos.length === 1 && checked.photos[0].imageId === '71lzv7YikvL');
+  expect('an unknown image role is dropped', checked.photos[0].imageRole === null);
+  expect('a line with an impossible box is dropped', !checked.photos[0].lines.some((l) => l.text === 'impossible box'));
+  expect('a long line is cut to 300 characters', checked.photos[0].lines.at(-1).text.length === 300);
+  const many = Array.from({ length: 12 }, (_, i) => ({ imageId: `71lzv7Yik${String(i).padStart(2, '0')}`, lines: [] }));
+  expect('at most 8 photos', parseBrowserLabelReads(reads(many)).photos.length === 8);
+
+  // Two values these reads miss: Mad Angles' sugar and Paper Boat's energy.
+  const KNOWN_MISSES = new Set(['71lzv7YikvL sugar_g', '713X15ae97L energy_kcal']);
+  for (const photo of data.photos) {
+    const result = extractFromBrowserReads(parseBrowserLabelReads(reads([{ ...photo, imageRole: 'nutrition_table' }])));
+    expect(`${photo.name}: recorded as read on the device`, result?.nutritionEngine === BROWSER_OCR_ENGINE);
+    for (const [field, want] of Object.entries(photo.expected)) {
+      if (!KNOWN_MISSES.has(`${photo.imageId} ${field}`)) check(`${photo.name} (read on the device)`, field, result?.nutrition?.[field], want);
+    }
+  }
+
+  const lays = data.photos.find((p) => p.imageId === '713sNNZYajL');
+  const payload = {
+    retailer: 'amazon_in',
+    asin: 'B0TESTDEV1',
+    url: 'https://www.amazon.in/dp/B0TESTDEV1',
+    title: "Lay's Potato Chips - India's Magic Masala 58g",
+    autoNutritionOcr: true,
+    browserLabelReads: reads([{ ...lays, imageRole: 'nutrition_table' }]),
+  };
+  const result = await analyzeProduct(payload);
+  expect('the analyze route parses the device’s read', result.enrichment?.ocrOnDevice === true && result.enrichment?.nutritionSource === 'label_ocr');
+  check("Lay's read on the device, through the analyze route", 'energy_kcal', result.enrichment?.parsedNutrition?.energy_kcal, lays.expected.energy_kcal);
+  expect('the engine and GPU are recorded', result.enrichment?.ocrDeviceEngine?.name === BROWSER_OCR_ENGINE && Boolean(result.enrichment.ocrDeviceEngine.gpu?.vendor));
+  const { browserLabelReads, ...withoutReads } = payload;
+  expect('a request with a device read is cached apart from one without', cacheKey(payload) !== cacheKey(withoutReads));
+  const [listed] = await analyzeBatch([payload]);
+  expect('listing scores ignore device reads', listed.result?.enrichment?.ocrOnDevice === false);
+  const foreign = await analyzeProduct({
+    ...withoutReads,
+    asin: 'B0TESTDEV2',
+    url: 'https://www.amazon.in/dp/B0TESTDEV2',
+    browserLabelReads: { ...browserLabelReads, engine: { name: 'tesseract' } },
+  });
+  expect('reads from another engine are not used', foreign.enrichment?.ocrOnDevice === false);
+}
+
 /** OCR passes are reused by image pixels + settings only, and never stale or mismatched. */
 async function runOcrMemoTests() {
   const expect = (label, ok) => {
@@ -1615,6 +1693,7 @@ runCpuShareTests();
 runPaddleOcrTests();
 await runOcrLimiterTests();
 await runBatchAndJobTests();
+await runBrowserLabelReadTests();
 await runOcrMemoTests();
 await runCompositionMergeTest();
 runMaterialCompositionTests();

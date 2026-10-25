@@ -26,7 +26,8 @@ import {
 import { looksLightOnDark, extractTopLeftNutritionCrop, preprocessLabelBufferSoft, preprocessLabelBufferInverted } from './labelPreprocess.js';
 import { createMemoizedOcrWorker } from './ocrMemo.js';
 import { OCR_TIME_SCALE } from './ocrTiming.js';
-import { recognizeWithPaddle } from './paddleOcr.js';
+import { linesFromBoxes, recognizeWithPaddle } from './paddleOcr.js';
+import { BROWSER_OCR_ENGINE } from './browserLabelReads.js';
 
 const NUTRITION_ALT_RE =
   /nutrition|ingredient|label|facts|back\s*of|pack|barcode|composition|allergen|per\s*100/i;
@@ -516,6 +517,230 @@ function applyCompositionText(state, text) {
   if (ing.length > state.ingredientsText.length) state.ingredientsText = ing;
 }
 
+/** What a read collects, photo by photo, before finishOcrState picks the result. */
+function newOcrState() {
+  return {
+    combinedText: '',
+    bestNutrition: null,
+    bestCount: 0,
+    bestNutritionImageId: null,
+    bestFromLabelChunk: false,
+    bestNutritionImage: false,
+    bestOcrScore: 0,
+    bestRowEvidence: 0,
+    compositionText: '',
+    ingredientsText: '',
+    perImageBlocks: [],
+    perImageNutrition: [],
+    barcodesFound: new Set(),
+    /** Engines whose text was read ('paddle' / 'tesseract' / 'paddle-browser'). */
+    engines: new Set(),
+  };
+}
+
+/**
+ * Whether the photos read so far hold a confident nutrition table, so the
+ * rest need not be read.
+ * @param {ReturnType<typeof newOcrState>} state
+ */
+function haveConfidentTable(state) {
+  const strongLabel = state.perImageNutrition.find(
+    (p) =>
+      p.nutritionImage &&
+      p.nutrition?.energy_kcal > 0 &&
+      ((p.confident &&
+        p.count >= 6 &&
+        p.rowEvidence >= 5 &&
+        p.ocrScore >= 120) ||
+        (hasCoreNutritionForScore(p.nutrition) && p.count >= 5))
+  );
+  const bestEnergy = Number(state.bestNutrition?.energy_kcal);
+  const beverageEnergy =
+    String(state.bestNutrition?.per || '').toLowerCase().includes('ml') &&
+    bestEnergy >= 15 &&
+    bestEnergy <= 150;
+  const coreFromBest =
+    hasCoreNutritionForScore(state.bestNutrition) &&
+    nutritionFieldCount(state.bestNutrition) >= 5 &&
+    (bestEnergy >= 150 || beverageEnergy);
+  return Boolean(strongLabel || coreFromBest);
+}
+
+/**
+ * The read extractFromProductImages makes, from pack photos the extension has
+ * already read on the user's device with PaddleOCR (browserLabelReads.js
+ * checked them): each photo's lines become text as the server's own PaddleOCR
+ * reads do, and go through the same parsing, order and winner choice. No image
+ * is fetched or OCRed. Null when no photo had text.
+ * @param {import('./browserLabelReads.js').BrowserLabelReads} reads
+ * @param {{ selectedImageUrl?: string, ocrSelectedOnly?: boolean }} [options]
+ */
+export function extractFromBrowserReads(reads, options = {}) {
+  const selectedImageId = amazonImageIdFromUrl(options.selectedImageUrl || '');
+  const ocrSelectedOnly = options.ocrSelectedOnly === true;
+  let photos = reads.photos;
+  if (ocrSelectedOnly && selectedImageId) {
+    const selected = photos.filter((p) => p.imageId === selectedImageId);
+    if (selected.length) photos = selected;
+  }
+  // The order the server reads uploads in (orderedBuffers below).
+  const roleRank = (r) => (r === 'nutrition_table' ? 0 : r === 'back_of_pack' ? 1 : 2);
+  photos = [...photos].sort(
+    (a, b) =>
+      Number(a.preferInvert) - Number(b.preferInvert) ||
+      roleRank(a.imageRole) - roleRank(b.imageRole) ||
+      b.triageScore - a.triageScore
+  );
+
+  const state = newOcrState();
+  let ocrSuccess = 0;
+  for (const photo of photos) {
+    const text = linesFromBoxes(photo.lines);
+    if (!text.trim()) continue;
+    ocrSuccess += 1;
+    state.engines.add(BROWSER_OCR_ENGINE);
+    // As ocrWithEscalation marks a PaddleOCR read: a label photo, or a complete table.
+    const paddle = scoreLabelOcrText(text);
+    const complete = paddle.confident && paddle.nutrition?.fat_g != null && nutritionFieldCount(paddle.nutrition) >= 5;
+    const labelImage = photo.labelImage || photo.imageRole === 'nutrition_table' || photo.imageRole === 'back_of_pack';
+    applyOcrText(state, normalizeOcrText(text), photo.imageId, { nutritionImage: complete || labelImage });
+    applyCompositionText(state, text);
+    if (haveConfidentTable(state)) break;
+  }
+  return finishOcrState(state, {
+    selectedImageId,
+    ocrSelectedOnly,
+    ocrAttempts: photos.length,
+    ocrSuccess,
+    ocrBudgetExceeded: false,
+    noText: () => null,
+  });
+}
+
+/**
+ * The read's result from the text applied to `state`: the winning nutrition
+ * table (refined against all the text), ingredients, variants and barcodes.
+ * `noText` gives the result when no text was read (null for none).
+ * @param {ReturnType<typeof newOcrState>} state
+ * @param {{ selectedImageId: string | null, ocrSelectedOnly: boolean, ocrAttempts: number, ocrSuccess: number, ocrBudgetExceeded: boolean, noText: () => object | null }} read
+ */
+function finishOcrState(state, { selectedImageId, ocrSelectedOnly, ocrAttempts, ocrSuccess, ocrBudgetExceeded, noText }) {
+  let {
+    combinedText,
+    compositionText,
+    bestNutrition,
+    bestCount,
+    ingredientsText,
+    perImageBlocks,
+    barcodesFound,
+  } = state;
+
+  const winner = pickNutritionWinner(state, selectedImageId, ocrSelectedOnly);
+  if (winner) {
+    bestNutrition = winner.nutrition;
+    bestCount = winner.count;
+    state.bestNutritionImageId = winner.imageId;
+  } else if (!ocrSelectedOnly) {
+    if (
+      (!bestNutrition || bestCount < 3) &&
+      hasPackLabelSection(combinedText)
+    ) {
+      const fromCombined = refineEnergyFromLabel(
+        combinedText,
+        sanitizeNutritionPer100g(parseBestNutritionBlock(combinedText))
+      );
+      const combinedCount = nutritionFieldCount(fromCombined);
+      if (
+        fromCombined &&
+        isConfidentLabelNutrition(fromCombined, combinedText) &&
+        combinedCount > bestCount
+      ) {
+        bestNutrition = fromCombined;
+        bestCount = combinedCount;
+      }
+    }
+  } else if (bestNutrition) {
+    const labelText =
+      (ocrSelectedOnly &&
+        state.perImageNutrition.find((p) => p.imageId === state.bestNutritionImageId)?.text) ||
+      combinedText;
+    bestNutrition = refineEnergyFromLabel(labelText, sanitizeNutritionPer100g(bestNutrition));
+    bestCount = nutritionFieldCount(bestNutrition);
+  }
+
+  if (bestNutrition && combinedText.trim()) {
+    bestNutrition = refineEnergyFromLabel(
+      combinedText,
+      sanitizeNutritionPer100g(bestNutrition)
+    );
+    bestCount = nutritionFieldCount(bestNutrition);
+  }
+
+  const combinedIng = sanitizeIngredientsText(extractIngredientsFromOcr(combinedText));
+  if (combinedIng.length > ingredientsText.length) {
+    ingredientsText = combinedIng;
+  }
+
+  if (ocrAttempts > 0 && ocrSuccess === 0) {
+    console.warn('[EcoHealth] OCR: no images could be read — using alt text only');
+    const altOnly = noText();
+    if (altOnly) {
+      altOnly.ocrAttempted = true;
+      altOnly.ocrImageCount = 0;
+      altOnly.ocrBudgetExceeded = ocrBudgetExceeded;
+    }
+    return altOnly;
+  }
+
+  if (!combinedText.trim()) {
+    const altOnly = noText();
+    if (altOnly && ocrAttempts > 0) {
+      altOnly.ocrAttempted = true;
+      altOnly.ocrImageCount = 0;
+      altOnly.ocrBudgetExceeded = ocrBudgetExceeded;
+    }
+    return altOnly;
+  }
+
+  let variantBlocks = dedupeNutritionBlocks(perImageBlocks);
+  if (variantBlocks.length < 2) {
+    variantBlocks = dedupeNutritionBlocks([
+      ...variantBlocks,
+      ...collectAllNutritionBlocks(combinedText),
+      ...parseVariantBlocks(combinedText),
+    ]);
+  }
+
+  const barcode = pickResultBarcode(barcodesFound, variantBlocks);
+
+  const labelPackDetected =
+    hasPackLabelSection(combinedText) &&
+    (ingredientsText.length > 15 ||
+      nutritionFieldCount(bestNutrition) >= 2 ||
+      bestNutrition?.energy_kcal != null);
+
+  return {
+    text: combinedText,
+    compositionText,
+    nutrition: bestNutrition,
+    barcode,
+    barcodes: [...barcodesFound],
+    ingredientsText,
+    variants: variantBlocks.length >= 2 ? variantBlocks : undefined,
+    sources: ocrSuccess > 0 ? ['product_image_ocr'] : ['product_image_alt'],
+    ocrImageCount: ocrSuccess,
+    ocrAttempted: ocrAttempts > 0,
+    ocrBudgetExceeded,
+    labelPackDetected,
+    bestNutritionImageId: state.bestNutritionImageId,
+    ocrParsedFields: nutritionFieldCount(bestNutrition),
+    nutritionConfident: isConfidentLabelNutrition(bestNutrition, combinedText),
+    // A read made only by PaddleOCR may outrank an Open Food Facts record
+    // (merge.js); one Tesseract helped with may not.
+    nutritionEngine: state.engines.size === 1 ? [...state.engines][0] : state.engines.size ? 'mixed' : null,
+  };
+}
+
 /**
  * @param {Array<{ url: string, alt?: string }>} images
  * @param {{ selectedImageUrl?: string, imageBuffers?: Array<{ base64: string, mimeType?: string, alt?: string, url?: string }>, timeScale?: number }} [options]
@@ -610,23 +835,7 @@ export async function extractFromProductImages(images, options = {}) {
     worker = createMemoizedOcrWorker(() => createWorker('eng'));
     await worker.setParameters({ tessedit_pageseg_mode: '6' });
 
-    const state = {
-      combinedText: '',
-      bestNutrition: null,
-      bestCount: 0,
-      bestNutritionImageId: null,
-      bestFromLabelChunk: false,
-      bestNutritionImage: false,
-      bestOcrScore: 0,
-      bestRowEvidence: 0,
-      compositionText: '',
-      ingredientsText: '',
-      perImageBlocks: [],
-      perImageNutrition: [],
-      barcodesFound: new Set(),
-      /** Engines whose text was read ('paddle' / 'tesseract'). */
-      engines: new Set(),
-    };
+    const state = newOcrState();
     let ocrAttempts = 0;
     let ocrSuccess = 0;
     let ocrBudgetExceeded = false;
@@ -1020,26 +1229,7 @@ export async function extractFromProductImages(images, options = {}) {
         { nutritionImage, supplementalNutrition, supplementalRowEvidence }
       );
       applyCompositionText(state, compositionText);
-      const strongLabel = state.perImageNutrition.find(
-        (p) =>
-          p.nutritionImage &&
-          p.nutrition?.energy_kcal > 0 &&
-          ((p.confident &&
-            p.count >= 6 &&
-            p.rowEvidence >= 5 &&
-            p.ocrScore >= 120) ||
-            (hasCoreNutritionForScore(p.nutrition) && p.count >= 5))
-      );
-      const bestEnergy = Number(state.bestNutrition?.energy_kcal);
-      const beverageEnergy =
-        String(state.bestNutrition?.per || '').toLowerCase().includes('ml') &&
-        bestEnergy >= 15 &&
-        bestEnergy <= 150;
-      const coreFromBest =
-        hasCoreNutritionForScore(state.bestNutrition) &&
-        nutritionFieldCount(state.bestNutrition) >= 5 &&
-        (bestEnergy >= 150 || beverageEnergy);
-      if (strongLabel || coreFromBest) {
+      if (haveConfidentTable(state)) {
         console.info(
           '[EcoHealth] Found confident nutrition table, skipping remaining buffers'
         );
@@ -1136,120 +1326,14 @@ export async function extractFromProductImages(images, options = {}) {
       }
     }
 
-    let {
-      combinedText,
-      compositionText,
-      bestNutrition,
-      bestCount,
-      ingredientsText,
-      perImageBlocks,
-      barcodesFound,
-    } = state;
-
-    const winner = pickNutritionWinner(state, selectedImageId, ocrSelectedOnly);
-    if (winner) {
-      bestNutrition = winner.nutrition;
-      bestCount = winner.count;
-      state.bestNutritionImageId = winner.imageId;
-    } else if (!ocrSelectedOnly) {
-      if (
-        (!bestNutrition || bestCount < 3) &&
-        hasPackLabelSection(combinedText)
-      ) {
-        const fromCombined = refineEnergyFromLabel(
-          combinedText,
-          sanitizeNutritionPer100g(parseBestNutritionBlock(combinedText))
-        );
-        const combinedCount = nutritionFieldCount(fromCombined);
-        if (
-          fromCombined &&
-          isConfidentLabelNutrition(fromCombined, combinedText) &&
-          combinedCount > bestCount
-        ) {
-          bestNutrition = fromCombined;
-          bestCount = combinedCount;
-        }
-      }
-    } else if (bestNutrition) {
-      const labelText =
-        (ocrSelectedOnly &&
-          state.perImageNutrition.find((p) => p.imageId === state.bestNutritionImageId)?.text) ||
-        combinedText;
-      bestNutrition = refineEnergyFromLabel(labelText, sanitizeNutritionPer100g(bestNutrition));
-      bestCount = nutritionFieldCount(bestNutrition);
-    }
-
-    if (bestNutrition && combinedText.trim()) {
-      bestNutrition = refineEnergyFromLabel(
-        combinedText,
-        sanitizeNutritionPer100g(bestNutrition)
-      );
-      bestCount = nutritionFieldCount(bestNutrition);
-    }
-
-    const combinedIng = sanitizeIngredientsText(extractIngredientsFromOcr(combinedText));
-    if (combinedIng.length > ingredientsText.length) {
-      ingredientsText = combinedIng;
-    }
-
-    if (ocrAttempts > 0 && ocrSuccess === 0) {
-      console.warn('[EcoHealth] OCR: no images could be read — using alt text only');
-      const altOnly = extractFromImageAltsOnly(ranked);
-      if (altOnly) {
-        altOnly.ocrAttempted = true;
-        altOnly.ocrImageCount = 0;
-        altOnly.ocrBudgetExceeded = ocrBudgetExceeded;
-      }
-      return altOnly;
-    }
-
-    if (!combinedText.trim()) {
-      const altOnly = extractFromImageAltsOnly(ranked);
-      if (altOnly && ocrAttempts > 0) {
-        altOnly.ocrAttempted = true;
-        altOnly.ocrImageCount = 0;
-        altOnly.ocrBudgetExceeded = ocrBudgetExceeded;
-      }
-      return altOnly;
-    }
-
-    let variantBlocks = dedupeNutritionBlocks(perImageBlocks);
-    if (variantBlocks.length < 2) {
-      variantBlocks = dedupeNutritionBlocks([
-        ...variantBlocks,
-        ...collectAllNutritionBlocks(combinedText),
-        ...parseVariantBlocks(combinedText),
-      ]);
-    }
-
-    const barcode = pickResultBarcode(barcodesFound, variantBlocks);
-
-    const labelPackDetected =
-      hasPackLabelSection(combinedText) &&
-      (ingredientsText.length > 15 ||
-        nutritionFieldCount(bestNutrition) >= 2 ||
-        bestNutrition?.energy_kcal != null);
-
-    return {
-      text: combinedText,
-      compositionText,
-      nutrition: bestNutrition,
-      barcode,
-      barcodes: [...barcodesFound],
-      ingredientsText,
-      variants: variantBlocks.length >= 2 ? variantBlocks : undefined,
-      sources: ocrSuccess > 0 ? ['product_image_ocr'] : ['product_image_alt'],
-      ocrImageCount: ocrSuccess,
-      ocrAttempted: ocrAttempts > 0,
+    return finishOcrState(state, {
+      selectedImageId,
+      ocrSelectedOnly,
+      ocrAttempts,
+      ocrSuccess,
       ocrBudgetExceeded,
-      labelPackDetected,
-      bestNutritionImageId: state.bestNutritionImageId,
-      ocrParsedFields: nutritionFieldCount(bestNutrition),
-      nutritionConfident: isConfidentLabelNutrition(bestNutrition, combinedText),
-      // A read made only by PaddleOCR may outrank an Open Food Facts record
-      // (merge.js); one Tesseract helped with may not.
-      nutritionEngine: state.engines.size === 1 ? [...state.engines][0] : state.engines.size ? 'mixed' : null,
-    };
+      noText: () => extractFromImageAltsOnly(ranked),
+    });
   } catch (e) {
     console.warn('[EcoHealth] OCR pipeline failed:', e.message || e);
     return extractFromImageAltsOnly(ranked);

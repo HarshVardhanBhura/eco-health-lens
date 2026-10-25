@@ -3,7 +3,8 @@ import { fetchFirstByBarcodes } from '../services/openFoodFacts.js';
 import { matchByName, offIndexVersion, offProductFromEntry } from '../services/offIndex.js';
 import { getSharedLabel, scheduleSharedLabelRead } from '../services/sharedLabels.js';
 import { extractBarcodesFromBuffers, offHasUsableNutrition } from '../services/barcodeScan.js';
-import { extractFromProductImages } from '../services/imageOcr.js';
+import { extractFromBrowserReads, extractFromProductImages } from '../services/imageOcr.js';
+import { BROWSER_OCR_ENGINE, parseBrowserLabelReads } from '../services/browserLabelReads.js';
 import { mergeProductData } from '../services/merge.js';
 import { detectProductType } from '../scoring/detectProductType.js';
 import { detectProduce, applyProduceNutrition } from '../scoring/produce.js';
@@ -171,6 +172,11 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
 
   const hasBuffers = (payload.productImageBuffers || []).length > 0;
   const skipHeavyOcr = payload.skipImageOcr === true;
+  // The pack label as the extension read it on the user's device: its text is
+  // parsed here instead of OCRing the uploads, and it only ever shapes this
+  // request's result (browserLabelReads.js). The uploads are still decoded for
+  // barcodes below.
+  const browserReads = skipHeavyOcr ? null : parseBrowserLabelReads(payload.browserLabelReads);
 
   /** @type {string[]} */
   const pageBarcode =
@@ -235,11 +241,13 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
   // card gets): a pack read other users' visits established for this exact
   // gallery — derived by the server from Amazon's own images, see
   // sharedLabels.js — then the local Open Food Facts index by brand + name.
-  // A selected gallery image asks for this pack's own label to be read.
-  const readOwnLabel = payload.ocrSelectedOnly === true || payload.forceImageOcr === true;
-  // Where PaddleOCR reads labels, the pack's own label outranks a barcode's
-  // Open Food Facts record (merge.js), so it is read even when there is one.
-  const labelOutranksOff = paddleOcrWanted();
+  // A selected gallery image asks for this pack's own label to be read, and a
+  // read made on the device is this pack's own label already.
+  const readOwnLabel = payload.ocrSelectedOnly === true || payload.forceImageOcr === true || Boolean(browserReads);
+  // Where PaddleOCR reads labels (here, or on the device), the pack's own label
+  // outranks a barcode's Open Food Facts record (merge.js), so it is read even
+  // when there is one.
+  const labelOutranksOff = paddleOcrWanted() || Boolean(browserReads);
   // A manual refresh reads this pack again rather than reusing the stored read.
   const shared =
     likelyFood &&
@@ -305,7 +313,7 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
       payload.forceImageOcr === true);
 
 
-  if (runImageOcr && (payload.productImages?.length || hasBuffers)) {
+  if (runImageOcr && (payload.productImages?.length || hasBuffers || browserReads)) {
     const ocrBudgetMs = payload.ocrSelectedOnly
       ? 18_000
       : hasBuffers && payload.autoNutritionOcr
@@ -313,15 +321,27 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
         : offHit
           ? 12_000
           : 18_000;
-    const fullOcr = await extractFromProductImages(payload.productImages || [], {
-      selectedImageUrl: payload.selectedImageUrl,
-      imageBuffers: payload.productImageBuffers,
-      ocrSelectedOnly: payload.ocrSelectedOnly === true,
-      autoNutritionOcr: payload.autoNutritionOcr === true,
-      // Time spent queued comes out of the budget so the response still lands
-      // before the extension's request timeout (jobs have no such deadline).
-      ocrBudgetMs: options.ocrBudgetMs ?? Math.max(MIN_OCR_BUDGET_MS, ocrBudgetMs - ocrWaitMs),
-    });
+    if (browserReads) {
+      console.info(
+        '[EcoHealth] pack label read on the device:',
+        `${browserReads.photos.length} photos,`,
+        [browserReads.engine.gpu.vendor, browserReads.engine.gpu.architecture].filter(Boolean).join(' ') || 'unknown GPU'
+      );
+    }
+    const fullOcr = browserReads
+      ? extractFromBrowserReads(browserReads, {
+          selectedImageUrl: payload.selectedImageUrl,
+          ocrSelectedOnly: payload.ocrSelectedOnly === true,
+        })
+      : await extractFromProductImages(payload.productImages || [], {
+          selectedImageUrl: payload.selectedImageUrl,
+          imageBuffers: payload.productImageBuffers,
+          ocrSelectedOnly: payload.ocrSelectedOnly === true,
+          autoNutritionOcr: payload.autoNutritionOcr === true,
+          // Time spent queued comes out of the budget so the response still lands
+          // before the extension's request timeout (jobs have no such deadline).
+          ocrBudgetMs: options.ocrBudgetMs ?? Math.max(MIN_OCR_BUDGET_MS, ocrBudgetMs - ocrWaitMs),
+        });
     imageData = fullOcr || imageData;
     for (const b of [imageData?.barcode, ...(imageData?.barcodes || [])].filter(Boolean)) {
       if (!barcodesToTry.includes(b)) barcodesToTry.push(b);
@@ -545,7 +565,9 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     !result.variants?.length
   ) {
     result.message =
-      'Nutrition read from product packaging images (pack label OCR).';
+      imageData?.nutritionEngine === BROWSER_OCR_ENGINE
+        ? 'Nutrition read from product packaging images on your device (pack label OCR).'
+        : 'Nutrition read from product packaging images (pack label OCR).';
   } else if (
     (productType === 'food' || productType === 'ambiguous') &&
     merged.packLabelRead &&
@@ -665,6 +687,9 @@ async function runAnalysis(payload, key, ocrWaitMs, options) {
     nutritionComplete: hasCoreNutritionForScore(merged.nutrition),
     ocrRan: Boolean(imageData?.sources?.includes('product_image_ocr')),
     ocrImageCount: imageData?.ocrImageCount ?? 0,
+    // The label was read on the user's device; which engine and GPU read it.
+    ocrOnDevice: imageData?.nutritionEngine === BROWSER_OCR_ENGINE,
+    ocrDeviceEngine: imageData?.nutritionEngine === BROWSER_OCR_ENGINE ? browserReads.engine : null,
     ocrParsedFields: imageData?.ocrParsedFields ?? nutritionFieldCount(merged.nutrition),
     bestNutritionImageId: imageData?.bestNutritionImageId ?? null,
     imageClarity: payload.productImageClarity ?? null,
@@ -757,7 +782,14 @@ export async function analyzeBatch(items, options = {}) {
           results[i] = { asin: item.asin, unmatched: true };
           continue;
         }
-        const page = { ...item, productImageBuffers: undefined, forceRefresh: undefined, skipImageOcr: true };
+        // Listing scores use page data and the server's own reads only.
+        const page = {
+          ...item,
+          productImageBuffers: undefined,
+          browserLabelReads: undefined,
+          forceRefresh: undefined,
+          skipImageOcr: true,
+        };
         const result = await analyzeProduct(page);
         // The analysis can still turn the match down (produce, non-food).
         results[i] =
