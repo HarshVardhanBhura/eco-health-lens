@@ -3378,7 +3378,42 @@ const listing = {
   started: false,
   /** Last summary sent to the panel. */
   lastSummary: '',
+  /** @type {Promise<boolean> | null} wake ping to the scoring server in flight */
+  wake: null,
+  /** True while a slow wake is on, so waiting badges say why. */
+  waking: false,
 };
+
+const LISTING_WAKE_NOTICE_MS = 1500;
+
+/**
+ * Make sure the scoring server is up before sending it cards. The free server
+ * sleeps when idle and takes up to a minute to start; requests sent meanwhile
+ * fail. The service worker skips the ping when the server answered in the
+ * last minute, so this is cheap to call before every request.
+ * @returns {Promise<boolean>} whether the server answered
+ */
+function wakeListingServer() {
+  if (listing.wake) return listing.wake;
+  // A warm server answers at once: only say "waking" when it doesn't.
+  const notice = setTimeout(() => setListingWaking(true), LISTING_WAKE_NOTICE_MS);
+  listing.wake = sendRuntimeMessage({ type: 'WAKE_BACKEND' }).then((response) => {
+    clearTimeout(notice);
+    listing.wake = null;
+    setListingWaking(false);
+    return response?.ok === true;
+  });
+  return listing.wake;
+}
+
+/** @param {boolean} waking */
+function setListingWaking(waking) {
+  if (listing.waking === waking) return;
+  listing.waking = waking;
+  for (const card of listing.cards.values()) {
+    if (card.state === 'matching' || card.state === 'scoring') renderListingCard(card);
+  }
+}
 
 /** @param {object} message */
 function sendRuntimeMessage(message) {
@@ -3563,14 +3598,16 @@ function matchListingTitles(cards) {
       title: card.title,
       brand: card.brand || undefined,
     }));
-    const request = sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads, matchOnly: true }).then((response) => {
-      for (const { asin, result } of response?.results || []) {
-        const card = listing.cards.get(asin);
-        if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
-        settleListingCard(card, result);
-      }
-      scheduleListingSummary();
-    });
+    const request = wakeListingServer()
+      .then(() => sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads, matchOnly: true }))
+      .then((response) => {
+        for (const { asin, result } of response?.results || []) {
+          const card = listing.cards.get(asin);
+          if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
+          settleListingCard(card, result);
+        }
+        scheduleListingSummary();
+      });
     requests.push(request);
   }
   Promise.all(requests).finally(() => {
@@ -3738,6 +3775,7 @@ function flushListingBatch() {
 
 /** @param {object[]} payloads */
 async function sendListingBatch(payloads) {
+  await wakeListingServer();
   const response = await sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads });
   const byAsin = new Map((response?.results || []).map((r) => [r.asin, r.result]));
   for (const payload of payloads) {
@@ -3811,6 +3849,14 @@ function listingBadgeView(card) {
       band: 'loading',
       label: 'Paused',
       tooltip: 'Amazon is limiting background page loads — scoring resumes in a few minutes.',
+    };
+  }
+  if (listing.waking && (card.state === 'matching' || card.state === 'scoring')) {
+    return {
+      score: '…',
+      band: 'loading',
+      label: 'Waking server…',
+      tooltip: 'The scoring server was asleep — it takes up to a minute to start.',
     };
   }
   return { score: '…', band: 'loading', label: 'Scoring…', tooltip: 'Reading this product’s page' };
