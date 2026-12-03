@@ -3344,6 +3344,9 @@ const LISTING_MATCH_BATCH_SIZE = 24;
 const LISTING_MATCH_WAIT_MS = 3000;
 /** Pause background page loads this long after Amazon answers with a robot check. */
 const LISTING_THROTTLE_BACKOFF_MS = 5 * 60_000;
+// When a whole batch fails (server unreachable), its cards wait and are sent
+// again after each of these delays before they show "Tap to retry".
+const LISTING_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
 
 class ListingThrottledError extends Error {}
 
@@ -3357,6 +3360,8 @@ class ListingThrottledError extends Error {}
  *   url: string,
  *   state: 'new' | 'matching' | 'waiting' | 'queued' | 'paused' | 'scoring' | 'done' | 'failed',
  *   result?: object | null,
+ *   failure?: 'server' | 'product',
+ *   payload?: object,
  * }} ListingCard
  */
 
@@ -3378,20 +3383,121 @@ const listing = {
   started: false,
   /** Last summary sent to the panel. */
   lastSummary: '',
+  /** @type {Promise<boolean> | null} wake ping to the scoring server in flight */
+  wake: null,
+  /** True while a slow wake is on, so waiting badges say why. */
+  waking: false,
+  /** @type {object[]} payloads held back while the server can't be reached */
+  retryPayloads: [],
+  /** Index into LISTING_RETRY_DELAYS_MS for the next retry. */
+  retryAttempt: 0,
+  /** @type {ReturnType<typeof setTimeout> | undefined} set while a retry waits */
+  retryTimer: undefined,
+  /**
+   * True once the extension was reloaded or updated under this page: this
+   * script can't reach it any more, so scoring stops until the page reloads.
+   */
+  disconnected: false,
 };
 
-/** @param {object} message */
+const LISTING_WAKE_NOTICE_MS = 1500;
+
+/**
+ * Make sure the scoring server is up before sending it cards. The free server
+ * sleeps when idle and takes up to a minute to start; requests sent meanwhile
+ * fail. The service worker skips the ping when the server answered in the
+ * last minute, so this is cheap to call before every request.
+ * @returns {Promise<boolean | null>} true when the server answered, false when
+ *   it kept not answering until the wake gave up, null when the service worker
+ *   didn't answer at all
+ */
+function wakeListingServer() {
+  if (listing.wake) return listing.wake;
+  // A warm server answers at once: only say "waking" when it doesn't.
+  const notice = setTimeout(() => setListingWaking(true), LISTING_WAKE_NOTICE_MS);
+  listing.wake = sendRuntimeMessage({ type: 'WAKE_BACKEND' }).then((response) => {
+    clearTimeout(notice);
+    listing.wake = null;
+    setListingWaking(false);
+    return response ? response.ok === true : null;
+  });
+  return listing.wake;
+}
+
+/** @param {boolean} waking */
+function setListingWaking(waking) {
+  if (listing.waking === waking) return;
+  listing.waking = waking;
+  rerenderListingCards('matching', 'scoring');
+}
+
+/** @param {...ListingCard['state']} states */
+function rerenderListingCards(...states) {
+  for (const card of listing.cards.values()) {
+    if (states.includes(card.state)) renderListingCard(card);
+  }
+}
+
+/**
+ * Resolves null when there's no answer. Notices when the extension was
+ * reloaded or updated under this page.
+ * @param {object} message
+ */
 function sendRuntimeMessage(message) {
   return new Promise((resolve) => {
+    if (listingDisconnected()) {
+      resolve(null);
+      return;
+    }
     try {
       chrome.runtime.sendMessage(message, (response) => {
-        resolve(chrome.runtime.lastError ? null : response ?? null);
+        const error = chrome.runtime.lastError;
+        if (error && (isContextInvalidated(error) || !extensionConnected())) onExtensionDisconnected();
+        resolve(error ? null : response ?? null);
       });
-    } catch {
-      // Extension reloaded: this content script is orphaned.
+    } catch (err) {
+      if (isContextInvalidated(err) || !extensionConnected()) onExtensionDisconnected();
       resolve(null);
     }
   });
+}
+
+/**
+ * False once the extension was reloaded or updated: this content script is
+ * left behind (orphaned) and every chrome.runtime call fails until the page
+ * reloads and gets the new one.
+ */
+function extensionConnected() {
+  try {
+    return Boolean(chrome.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+
+/** @param {unknown} err */
+function isContextInvalidated(err) {
+  return /context invalidated/i.test(String(/** @type {Error} */ (err)?.message ?? err));
+}
+
+/** True once the extension connection is lost; checks for it when not yet seen. */
+function listingDisconnected() {
+  if (!listing.disconnected && !extensionConnected()) onExtensionDisconnected();
+  return listing.disconnected;
+}
+
+/** Stop all scoring work and ask for a page reload on every card not yet scored. */
+function onExtensionDisconnected() {
+  if (listing.disconnected) return;
+  listing.disconnected = true;
+  console.info('[EcoHealth] the extension was reloaded or updated — reload this page to score products');
+  clearTimeout(listing.batchTimer);
+  clearTimeout(listing.retryTimer);
+  listing.retryTimer = undefined;
+  listing.pending.length = 0;
+  listing.retryPayloads.length = 0;
+  listing.fetchQueue.length = 0;
+  for (const card of listing.cards.values()) renderListingCard(card);
 }
 
 function startListingMode() {
@@ -3412,6 +3518,8 @@ function startListingMode() {
     // A product page opened from here may have read its pack label since:
     // Back restores this page as it was (back-forward cache), another tab
     // leaves it open, so look again when it is shown and when a result lands.
+    // Coming back to the tab is also when a reloaded extension is noticed
+    // (sendRuntimeMessage checks), so the cards ask for a reload at once.
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshListingFromProductPages();
     });
@@ -3563,14 +3671,17 @@ function matchListingTitles(cards) {
       title: card.title,
       brand: card.brand || undefined,
     }));
-    const request = sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads, matchOnly: true }).then((response) => {
-      for (const { asin, result } of response?.results || []) {
-        const card = listing.cards.get(asin);
-        if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
-        settleListingCard(card, result);
-      }
-      scheduleListingSummary();
-    });
+    // A failed match only costs time: the cards go on to be read from their pages.
+    const request = wakeListingServer()
+      .then((awake) => (awake ? sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads, matchOnly: true }) : null))
+      .then((response) => {
+        for (const { asin, result } of response?.results || []) {
+          const card = listing.cards.get(asin);
+          if (!result || !card || !['matching', 'waiting', 'queued', 'paused'].includes(card.state)) continue;
+          settleListingCard(card, result);
+        }
+        scheduleListingSummary();
+      });
     requests.push(request);
   }
   Promise.all(requests).finally(() => {
@@ -3632,7 +3743,7 @@ function queueListingCard(card) {
 }
 
 function pumpListingFetches() {
-  if (Date.now() < listing.pausedUntil) return;
+  if (Date.now() < listing.pausedUntil || listingDisconnected()) return;
   while (listing.activeFetches < LISTING_FETCH_CONCURRENCY && listing.fetchQueue.length) {
     const card = /** @type {ListingCard} */ (listing.fetchQueue.shift());
     listing.activeFetches++;
@@ -3650,8 +3761,12 @@ function pumpListingFetches() {
           pauseListingFetches(card);
           return;
         }
+        // Reading the page needs the extension (its selector file); the
+        // card already asks for a page reload.
+        if (listingDisconnected()) return;
         console.warn('[EcoHealth] listing card failed', card.asin, e?.message || e);
         card.state = 'failed';
+        card.failure = 'product';
         renderListingCard(card);
         scheduleListingSummary();
       })
@@ -3731,6 +3846,12 @@ function scheduleListingBatch() {
 
 function flushListingBatch() {
   clearTimeout(listing.batchTimer);
+  if (listingDisconnected()) {
+    listing.pending.length = 0;
+    return;
+  }
+  // While the server can't be reached, new cards wait for the next retry.
+  if (listing.retryTimer) return;
   while (listing.pending.length) {
     sendListingBatch(listing.pending.splice(0, LISTING_BATCH_SIZE));
   }
@@ -3738,17 +3859,81 @@ function flushListingBatch() {
 
 /** @param {object[]} payloads */
 async function sendListingBatch(payloads) {
-  const response = await sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads });
-  const byAsin = new Map((response?.results || []).map((r) => [r.asin, r.result]));
+  // The retry round this batch belongs to, read before any waiting: when a
+  // round gives up, the count starts over for new cards, not for the rest of
+  // that round.
+  const attempt = listing.retryAttempt;
+  const awake = await wakeListingServer();
+  const response = awake ? await sendRuntimeMessage({ type: 'ANALYZE_BATCH', payloads }) : null;
+  // No answer at all, or the request as a whole failed: that's the server
+  // or the connection, not these products. Hold them and try again — unless
+  // waiting won't help: the wake already kept trying for over a minute, or
+  // the server read the request and refused it.
+  if (!response?.ok) {
+    // The extension went away mid-request: the cards already ask for a reload.
+    if (listing.disconnected) return;
+    if (awake === false || response?.retryable === false) failListingPayloads(payloads, 'server');
+    else retryListingBatch(payloads, attempt);
+    scheduleListingSummary();
+    return;
+  }
+  listing.retryAttempt = 0;
+  const byAsin = new Map((response.results || []).map((r) => [r.asin, r.result]));
   for (const payload of payloads) {
     const card = listing.cards.get(payload.asin);
     // Its product page was analysed while this card's page was being read.
     if (!card || card.result?._source === 'product') continue;
     card.result = byAsin.get(payload.asin) || null;
     card.state = card.result ? 'done' : 'failed';
+    card.failure = card.result ? undefined : 'product';
     renderListingCard(card);
   }
   scheduleListingSummary();
+}
+
+/**
+ * The server couldn't be reached: hold these cards and send them again after
+ * a growing delay. After the last delay they show "Tap to retry", and the next
+ * cards start the delays over.
+ * @param {object[]} payloads
+ * @param {number} attempt the retry round the batch was sent in
+ */
+function retryListingBatch(payloads, attempt) {
+  const last = LISTING_RETRY_DELAYS_MS.length;
+  // Also give up on a late answer from an earlier round when no delay is left.
+  if (attempt >= last || (!listing.retryTimer && listing.retryAttempt >= last)) {
+    console.warn('[EcoHealth] scoring server still unreachable — giving up on these cards');
+    listing.retryAttempt = 0;
+    failListingPayloads(payloads, 'server');
+    return;
+  }
+  listing.retryPayloads.push(...payloads);
+  if (listing.retryTimer) return;
+  const delay = LISTING_RETRY_DELAYS_MS[listing.retryAttempt++];
+  console.warn(`[EcoHealth] scoring server unreachable — retrying in ${delay / 1000}s`);
+  listing.retryTimer = setTimeout(() => {
+    listing.retryTimer = undefined;
+    listing.pending.unshift(...listing.retryPayloads.splice(0));
+    rerenderListingCards('scoring');
+    flushListingBatch();
+  }, delay);
+  rerenderListingCards('scoring');
+}
+
+/**
+ * @param {object[]} payloads
+ * @param {'server' | 'product'} failure
+ */
+function failListingPayloads(payloads, failure) {
+  for (const payload of payloads) {
+    const card = listing.cards.get(payload.asin);
+    if (!card || card.state !== 'scoring') continue;
+    card.state = 'failed';
+    card.failure = failure;
+    // The page was read fine; a retry only needs to reach the server again.
+    card.payload = failure === 'server' ? payload : undefined;
+    renderListingCard(card);
+  }
 }
 
 /** @param {object | null | undefined} result */
@@ -3798,12 +3983,29 @@ function listingBadgeView(card) {
       score: shown.score,
       band: shown.band,
       label: `${shown.icon} ${shown.label}${grade ? ` · ${grade}` : ''}`,
-      tooltip:
-        r.message || r.health?.rationale?.[0]?.text || r.eco?.rationale?.[0]?.text || 'Open for the full breakdown',
+      tooltip: listing.disconnected
+        ? 'EcoHealth was updated — tap to reload this page'
+        : r.message || r.health?.rationale?.[0]?.text || r.eco?.rationale?.[0]?.text || 'Open for the full breakdown',
+    };
+  }
+  if (listing.disconnected) {
+    return {
+      score: '↻',
+      band: 'band-mid',
+      label: 'Reload page to score',
+      tooltip: 'EcoHealth was updated — tap to reload this page and score this product',
     };
   }
   if (card.state === 'failed') {
-    return { score: '↻', band: 'band-mid', label: '⚠ Tap to retry', tooltip: 'Could not score this product' };
+    return {
+      score: '↻',
+      band: 'band-mid',
+      label: '⚠ Tap to retry',
+      tooltip:
+        card.failure === 'server'
+          ? 'Could not reach the scoring server — tap to try again'
+          : 'Could not score this product — tap to try again',
+    };
   }
   if (card.state === 'paused') {
     return {
@@ -3811,6 +4013,22 @@ function listingBadgeView(card) {
       band: 'loading',
       label: 'Paused',
       tooltip: 'Amazon is limiting background page loads — scoring resumes in a few minutes.',
+    };
+  }
+  if (listing.waking && (card.state === 'matching' || card.state === 'scoring')) {
+    return {
+      score: '…',
+      band: 'loading',
+      label: 'Waking server…',
+      tooltip: 'The scoring server was asleep — it takes up to a minute to start.',
+    };
+  }
+  if (listing.retryTimer && card.state === 'scoring') {
+    return {
+      score: '…',
+      band: 'loading',
+      label: 'Retrying…',
+      tooltip: 'Could not reach the scoring server — trying again shortly.',
     };
   }
   return { score: '…', band: 'loading', label: 'Scoring…', tooltip: 'Reading this product’s page' };
@@ -3859,9 +4077,24 @@ function onListingBadgeClick(e) {
   e.stopPropagation();
   const card = listing.cards.get(/** @type {HTMLElement} */ (e.currentTarget).dataset.asin || '');
   if (!card) return;
+  // Only a fresh page gets the updated extension's script.
+  if (listingDisconnected()) {
+    location.reload();
+    return;
+  }
   if (card.state === 'failed') {
-    queueListingCard(card);
-    pumpListingFetches();
+    const payload = card.payload;
+    card.failure = undefined;
+    card.payload = undefined;
+    if (payload) {
+      card.state = 'scoring';
+      renderListingCard(card);
+      listing.pending.push(payload);
+      scheduleListingBatch();
+    } else {
+      queueListingCard(card);
+      pumpListingFetches();
+    }
     return;
   }
   if (card.state !== 'done' || !card.result) {
@@ -3933,6 +4166,12 @@ function publishListingSummary() {
  * @param {{ asin?: string, result?: object, payload?: object, view?: 'detail' | 'compare' }} detail
  */
 function openPanelFromPage(detail) {
+  // The extension was reloaded or updated: the panel can't be reached from
+  // this page any more, so load the page again instead of failing quietly.
+  if (listingDisconnected()) {
+    location.reload();
+    return;
+  }
   try {
     chrome.runtime.connect({ name: 'ecohealth-open-panel' });
   } catch (err) {

@@ -291,22 +291,49 @@ async function getTabAnalysis(tabId) {
  * @returns {Promise<import('../shared/types.js').AnalysisResult>}
  */
 let lastWakeAt = 0;
-/** @type {Promise<void> | null} */
+/** @type {Promise<boolean> | null} */
 let wakeInFlight = null;
 const WAKE_FRESH_MS = 60_000;
+// Chrome stops an extension service worker whose fetch() waits more than 30s
+// for a response, so a sleeping server's cold start (up to about a minute on
+// Render's free tier) is waited out in short polls, not one long request.
+const WAKE_ATTEMPT_MS = 25_000;
+const WAKE_BUDGET_MS = 100_000;
+const WAKE_POLL_GAP_MS = 2_000;
 
+/**
+ * Ping the server until it answers or the budget runs out.
+ * @returns {Promise<boolean>} whether the server answered
+ */
 async function wakeBackend() {
   // Only actually ping once per minute; dedupe concurrent callers (Phase 1/2
-  // retries) so a cold start doesn't trigger several 90s health pings.
-  if (Date.now() - lastWakeAt < WAKE_FRESH_MS) return;
+  // retries, listing batches) so a cold start is waited out once.
+  if (Date.now() - lastWakeAt < WAKE_FRESH_MS) return true;
   if (wakeInFlight) return wakeInFlight;
   wakeInFlight = (async () => {
+    const deadline = Date.now() + WAKE_BUDGET_MS;
+    let lastError = '';
     try {
-      const base = await getApiBaseUrl();
-      await fetch(`${base}/v1/health`, { signal: AbortSignal.timeout(90_000) });
-      lastWakeAt = Date.now();
-    } catch (e) {
-      console.warn('[EcoHealth] backend wake', e?.message || e);
+      while (Date.now() < deadline) {
+        // An extension API call resets the worker's idle timer between polls.
+        await chrome.runtime.getPlatformInfo().catch(() => {});
+        const base = await getApiBaseUrl();
+        try {
+          const res = await fetch(`${base}/v1/health`, {
+            signal: AbortSignal.timeout(Math.min(WAKE_ATTEMPT_MS, Math.max(1_000, deadline - Date.now()))),
+          });
+          if (res.ok) {
+            lastWakeAt = Date.now();
+            return true;
+          }
+          lastError = `health ${res.status}`;
+        } catch (e) {
+          lastError = String(e?.message || e);
+        }
+        await new Promise((r) => setTimeout(r, WAKE_POLL_GAP_MS));
+      }
+      console.warn('[EcoHealth] backend wake gave up:', lastError);
+      return false;
     } finally {
       wakeInFlight = null;
     }
@@ -375,7 +402,7 @@ async function analyzeBatchRemote(payloads, options = {}) {
     }
     return results;
   }
-  if (!res.ok) throw new Error((await res.text()) || `API ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error((await res.text()) || `API ${res.status}`), { status: res.status });
   const results = (await res.json()).results || [];
   if (!matchOnly) return results;
   return results.map((r) =>
@@ -502,7 +529,7 @@ function openSidePanelNow(tabId) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'WAKE_BACKEND') {
-    wakeBackend().then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+    wakeBackend().then((awake) => sendResponse({ ok: awake })).catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -558,7 +585,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, results });
     })().catch((err) => {
       console.warn('[EcoHealth] listing batch failed', err?.message || err);
-      sendResponse({ ok: false, error: String(err?.message || err) });
+      // A 4xx means the server read the request and turned it down: sending
+      // it again won't help. Anything else (offline, timeout, 5xx) may pass
+      // on a later try.
+      const status = err?.status;
+      const retryable = !(status >= 400 && status < 500) || status === 408 || status === 429;
+      sendResponse({ ok: false, error: String(err?.message || err), retryable });
     });
     return true;
   }
