@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "EcoHealth Lens",
   "version": "1.11.0",
-  "description": "Eco and health scores for Amazon India products — informational only.",
+  "description": "Health and eco scores on Amazon India product pages and search results, with a side panel that explains and ranks them.",
   "permissions": [
     "storage",
     "sidePanel",
