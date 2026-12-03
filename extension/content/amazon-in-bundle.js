@@ -3393,6 +3393,11 @@ const listing = {
   retryAttempt: 0,
   /** @type {ReturnType<typeof setTimeout> | undefined} set while a retry waits */
   retryTimer: undefined,
+  /**
+   * True once the extension was reloaded or updated under this page: this
+   * script can't reach it any more, so scoring stops until the page reloads.
+   */
+  disconnected: false,
 };
 
 const LISTING_WAKE_NOTICE_MS = 1500;
@@ -3433,18 +3438,66 @@ function rerenderListingCards(...states) {
   }
 }
 
-/** @param {object} message */
+/**
+ * Resolves null when there's no answer. Notices when the extension was
+ * reloaded or updated under this page.
+ * @param {object} message
+ */
 function sendRuntimeMessage(message) {
   return new Promise((resolve) => {
+    if (listingDisconnected()) {
+      resolve(null);
+      return;
+    }
     try {
       chrome.runtime.sendMessage(message, (response) => {
-        resolve(chrome.runtime.lastError ? null : response ?? null);
+        const error = chrome.runtime.lastError;
+        if (error && (isContextInvalidated(error) || !extensionConnected())) onExtensionDisconnected();
+        resolve(error ? null : response ?? null);
       });
-    } catch {
-      // Extension reloaded: this content script is orphaned.
+    } catch (err) {
+      if (isContextInvalidated(err) || !extensionConnected()) onExtensionDisconnected();
       resolve(null);
     }
   });
+}
+
+/**
+ * False once the extension was reloaded or updated: this content script is
+ * left behind (orphaned) and every chrome.runtime call fails until the page
+ * reloads and gets the new one.
+ */
+function extensionConnected() {
+  try {
+    return Boolean(chrome.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+
+/** @param {unknown} err */
+function isContextInvalidated(err) {
+  return /context invalidated/i.test(String(/** @type {Error} */ (err)?.message ?? err));
+}
+
+/** True once the extension connection is lost; checks for it when not yet seen. */
+function listingDisconnected() {
+  if (!listing.disconnected && !extensionConnected()) onExtensionDisconnected();
+  return listing.disconnected;
+}
+
+/** Stop all scoring work and ask for a page reload on every card not yet scored. */
+function onExtensionDisconnected() {
+  if (listing.disconnected) return;
+  listing.disconnected = true;
+  console.info('[EcoHealth] the extension was reloaded or updated — reload this page to score products');
+  clearTimeout(listing.batchTimer);
+  clearTimeout(listing.retryTimer);
+  listing.retryTimer = undefined;
+  listing.pending.length = 0;
+  listing.retryPayloads.length = 0;
+  listing.fetchQueue.length = 0;
+  for (const card of listing.cards.values()) renderListingCard(card);
 }
 
 function startListingMode() {
@@ -3465,6 +3518,8 @@ function startListingMode() {
     // A product page opened from here may have read its pack label since:
     // Back restores this page as it was (back-forward cache), another tab
     // leaves it open, so look again when it is shown and when a result lands.
+    // Coming back to the tab is also when a reloaded extension is noticed
+    // (sendRuntimeMessage checks), so the cards ask for a reload at once.
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshListingFromProductPages();
     });
@@ -3688,7 +3743,7 @@ function queueListingCard(card) {
 }
 
 function pumpListingFetches() {
-  if (Date.now() < listing.pausedUntil) return;
+  if (Date.now() < listing.pausedUntil || listingDisconnected()) return;
   while (listing.activeFetches < LISTING_FETCH_CONCURRENCY && listing.fetchQueue.length) {
     const card = /** @type {ListingCard} */ (listing.fetchQueue.shift());
     listing.activeFetches++;
@@ -3706,6 +3761,9 @@ function pumpListingFetches() {
           pauseListingFetches(card);
           return;
         }
+        // Reading the page needs the extension (its selector file); the
+        // card already asks for a page reload.
+        if (listingDisconnected()) return;
         console.warn('[EcoHealth] listing card failed', card.asin, e?.message || e);
         card.state = 'failed';
         card.failure = 'product';
@@ -3788,6 +3846,10 @@ function scheduleListingBatch() {
 
 function flushListingBatch() {
   clearTimeout(listing.batchTimer);
+  if (listingDisconnected()) {
+    listing.pending.length = 0;
+    return;
+  }
   // While the server can't be reached, new cards wait for the next retry.
   if (listing.retryTimer) return;
   while (listing.pending.length) {
@@ -3808,6 +3870,8 @@ async function sendListingBatch(payloads) {
   // waiting won't help: the wake already kept trying for over a minute, or
   // the server read the request and refused it.
   if (!response?.ok) {
+    // The extension went away mid-request: the cards already ask for a reload.
+    if (listing.disconnected) return;
     if (awake === false || response?.retryable === false) failListingPayloads(payloads, 'server');
     else retryListingBatch(payloads, attempt);
     scheduleListingSummary();
@@ -3919,8 +3983,17 @@ function listingBadgeView(card) {
       score: shown.score,
       band: shown.band,
       label: `${shown.icon} ${shown.label}${grade ? ` · ${grade}` : ''}`,
-      tooltip:
-        r.message || r.health?.rationale?.[0]?.text || r.eco?.rationale?.[0]?.text || 'Open for the full breakdown',
+      tooltip: listing.disconnected
+        ? 'EcoHealth was updated — tap to reload this page'
+        : r.message || r.health?.rationale?.[0]?.text || r.eco?.rationale?.[0]?.text || 'Open for the full breakdown',
+    };
+  }
+  if (listing.disconnected) {
+    return {
+      score: '↻',
+      band: 'band-mid',
+      label: 'Reload page to score',
+      tooltip: 'EcoHealth was updated — tap to reload this page and score this product',
     };
   }
   if (card.state === 'failed') {
@@ -4004,6 +4077,11 @@ function onListingBadgeClick(e) {
   e.stopPropagation();
   const card = listing.cards.get(/** @type {HTMLElement} */ (e.currentTarget).dataset.asin || '');
   if (!card) return;
+  // Only a fresh page gets the updated extension's script.
+  if (listingDisconnected()) {
+    location.reload();
+    return;
+  }
   if (card.state === 'failed') {
     const payload = card.payload;
     card.failure = undefined;
@@ -4088,6 +4166,12 @@ function publishListingSummary() {
  * @param {{ asin?: string, result?: object, payload?: object, view?: 'detail' | 'compare' }} detail
  */
 function openPanelFromPage(detail) {
+  // The extension was reloaded or updated: the panel can't be reached from
+  // this page any more, so load the page again instead of failing quietly.
+  if (listingDisconnected()) {
+    location.reload();
+    return;
+  }
   try {
     chrome.runtime.connect({ name: 'ecohealth-open-panel' });
   } catch (err) {
