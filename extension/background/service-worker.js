@@ -402,7 +402,7 @@ async function analyzeBatchRemote(payloads, options = {}) {
     }
     return results;
   }
-  if (!res.ok) throw new Error((await res.text()) || `API ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error((await res.text()) || `API ${res.status}`), { status: res.status });
   const results = (await res.json()).results || [];
   if (!matchOnly) return results;
   return results.map((r) =>
@@ -585,7 +585,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, results });
     })().catch((err) => {
       console.warn('[EcoHealth] listing batch failed', err?.message || err);
-      sendResponse({ ok: false, error: String(err?.message || err) });
+      // A 4xx means the server read the request and turned it down: sending
+      // it again won't help. Anything else (offline, timeout, 5xx) may pass
+      // on a later try.
+      const status = err?.status;
+      const retryable = !(status >= 400 && status < 500) || status === 408 || status === 429;
+      sendResponse({ ok: false, error: String(err?.message || err), retryable });
     });
     return true;
   }
