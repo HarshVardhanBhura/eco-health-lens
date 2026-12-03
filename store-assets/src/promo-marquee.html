@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EcoHealth Lens marquee 1400x560</title>
+<link rel="stylesheet" href="promo.css">
+<style>
+  body { width: 1400px; height: 560px; display: flex; align-items: center; padding: 0 80px; gap: 70px; }
+  .left { flex: 1; }
+  .brand { gap: 26px; margin-bottom: 34px; }
+  .name { font-size: 64px; }
+  .tagline { font-size: 32px; line-height: 1.3; font-weight: 600; max-width: 640px; }
+  .sub { margin-top: 22px; font-size: 22px; color: #4a5f4c; max-width: 580px; line-height: 1.4; }
+  .right { width: 560px; position: relative; }
+  .results { padding: 10px 24px 46px; }
+  .row { gap: 18px; padding: 16px 0; border-bottom: 1px solid #eef1ee; }
+  .row:last-child { border-bottom: 0; }
+  .thumb { width: 64px; height: 64px; font-size: 34px; }
+  .title { font-size: 18px; font-weight: 600; margin-bottom: 4px; }
+  .meta { font-size: 14px; margin-bottom: 8px; }
+  .badge { font-size: 14px; }
+  .circle { min-width: 32px; height: 32px; font-size: 13px; }
+  .pill { position: absolute; right: 20px; bottom: -22px; font-size: 16px; padding: 13px 22px; }
+</style>
+</head>
+<body>
+  <div class="left">
+    <div class="brand">
+      <img src="../../extension/icons/icon128.png" width="128" height="128" alt="">
+      <div class="name">EcoHealth Lens</div>
+    </div>
+    <div class="tagline">Health and eco scores on Amazon India,<br>on product pages and search results</div>
+    <div class="sub">Compare the products on a page, and click any score to see why it got its grade.</div>
+  </div>
+  <div class="right">
+    <div class="results">
+      <div class="row">
+        <div class="thumb" style="background:#fff3e0">🥣</div>
+        <div>
+          <div class="title">Rolled oats, 1 kg</div>
+          <div class="meta">Breakfast cereal</div>
+          <span class="badge"><span class="circle band-high">78</span>🍎 Health · B</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="thumb" style="background:#ffebee">🍜</div>
+        <div>
+          <div class="title">Masala instant noodles, pack of 4</div>
+          <div class="meta">Packaged food</div>
+          <span class="badge"><span class="circle band-mid">41</span>🍎 Health · D</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="thumb" style="background:#e8f5e9">🪥</div>
+        <div>
+          <div class="title">Bamboo toothbrush, pack of 4</div>
+          <div class="meta">Personal care</div>
+          <span class="badge"><span class="circle band-high">82</span>🌿 Eco · A</span>
+        </div>
+      </div>
+    </div>
+    <span class="pill">🌿 Compare 3 scored products</span>
+  </div>
+</body>
+</html>
